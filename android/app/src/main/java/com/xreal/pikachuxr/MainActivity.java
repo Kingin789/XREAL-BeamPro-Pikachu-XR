@@ -59,6 +59,7 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
     protected void onCreate(Bundle savedInstanceState) {
         PikaNative.injectHexagonDspEnv(this);
         PikaNative.ensureLoaded(this);
+        PikaNative.prewarmAudioAsync(this);
 
         super.onCreate(savedInstanceState);
 

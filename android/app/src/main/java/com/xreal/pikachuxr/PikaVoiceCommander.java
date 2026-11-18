@@ -145,7 +145,8 @@ public final class PikaVoiceCommander {
 
             sIsListeningNow = true;
             sRecognizer.startListening(intent);
-            if (!sStatusLine.startsWith("🎙️ 已识别")) {
+            long sinceCmd = System.currentTimeMillis() - sLastCommandTimeMs;
+            if (!sStatusLine.startsWith("🎙️ 已识别") || sinceCmd > 3600L) {
                 sStatusLine = "🎙️ 语音监听中：请喊「皮卡丘，使用十万伏特 / 铁尾 / 电光一闪 / 电球」";
             }
         } catch (Throwable t) {
@@ -241,8 +242,9 @@ public final class PikaVoiceCommander {
                 sLastCommandTimeMs = now;
                 sLastCommandMove = moveId;
                 PikaNative.nativeQueueVoiceBattleMove(moveId);
-                String mvLabel = (moveId < MOVE_NAMES.length) ? MOVE_NAMES[moveId] : "🔄 再战一场";
-                sStatusLine = "🎙️ 已识别「" + raw.trim() + "」→ 下回合锁定 " + mvLabel;
+                String mvLabel = (moveId < MOVE_NAMES.length) ? MOVE_NAMES[moveId]
+                        : (moveId == 98 ? "🏳️ 退出对战" : (moveId == 97 ? "💛 皮卡丘元气回应" : "🔄 再战一场"));
+                sStatusLine = "🎙️ 已识别「" + raw.trim() + "」→ " + mvLabel;
                 Log.i(TAG, "Voice Battle Command matched: \"" + raw + "\" -> moveId=" + moveId);
                 return;
             }
@@ -268,29 +270,39 @@ public final class PikaVoiceCommander {
 
         // 0: ⚡ 十万伏特 (Check BEFORE 伏特攻击 so "十万伏特" never collides with "伏特"!)
         if (s.contains("十万伏特") || s.contains("10万伏特") || s.contains("十万福特") || s.contains("10万福特")
-                || s.contains("十万伏") || s.contains("10万伏") || s.contains("十万富特") || s.contains("十万博特")
-                || s.contains("十万模特") || s.contains("打雷") || s.contains("thunderbolt")) {
+                || s.contains("十万伏") || s.contains("10万伏") || s.contains("十万福") || s.contains("十万富特")
+                || s.contains("十万博特") || s.contains("十万模特") || s.contains("打雷") || s.contains("放电")
+                || s.contains("thunderbolt")) {
             return 0;
         }
         // 4: 💥 伏特攻击 / 伏特冲锋
         if (s.contains("伏特攻击") || s.contains("福特攻击") || s.contains("伏特冲锋") || s.contains("福特冲锋")
-                || s.contains("高压伏特") || s.contains("volttackle")) {
+                || s.contains("高压伏特") || s.contains("终极伏特") || s.contains("必杀技") || s.contains("volttackle")) {
             return 4;
         }
         // 1: 💨 电光一闪
         if (s.contains("电光一闪") || s.contains("电光一山") || s.contains("电光衣衫") || s.contains("电光一扇")
-                || s.contains("电光闪") || s.contains("电光一") || s.contains("quickattack")) {
+                || s.contains("电光石火") || s.contains("电光闪") || s.contains("电光一") || s.contains("quickattack")) {
             return 1;
         }
         // 2: 🗡️ 铁尾
         if (s.contains("铁尾") || s.contains("铁伟") || s.contains("铁卫") || s.contains("铁委")
-                || s.contains("铁味") || s.contains("贴尾") || s.contains("钢铁尾") || s.contains("irontail")) {
+                || s.contains("铁味") || s.contains("贴尾") || s.contains("钢铁尾") || s.contains("铁尾巴")
+                || s.contains("甩尾") || s.contains("irontail")) {
             return 2;
         }
         // 3: 🌐 电球 / 高压电球
         if (s.contains("电球") || s.contains("点球") || s.contains("电求") || s.contains("电秋")
-                || s.contains("高压电") || s.contains("electroball")) {
+                || s.contains("闪电球") || s.contains("高压电") || s.contains("electroball")) {
             return 3;
+        }
+        // 98: 🏳️ 退出对战 / 结束对战
+        if (s.contains("退出对战") || s.contains("结束对战") || s.contains("返回陪伴") || s.contains("不打了")) {
+            return 98;
+        }
+        // 97: 💛 皮卡丘加油 (Cute battle cheer acknowledgment without losing queued skill!)
+        if (s.contains("加油") || s.contains("上吧皮卡丘") || s.contains("皮卡丘上吧")) {
+            return 97;
         }
         // 99: 🔄 再战一场 / 满血复活
         if (s.contains("再来一局") || s.contains("再战一场") || s.contains("再来一次")

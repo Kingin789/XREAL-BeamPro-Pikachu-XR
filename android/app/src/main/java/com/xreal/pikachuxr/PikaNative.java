@@ -32,7 +32,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
 import java.lang.ref.WeakReference;
+import java.util.ArrayDeque;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 
@@ -958,6 +961,28 @@ public final class PikaNative {
     private static volatile long sVoiceStartMs = 0L;
     private static volatile long sVoiceBusyUntilMs = 0L;
     private static final Random sVoiceRng = new Random();
+    private static HandlerThread sAudioWorkerThread;
+    private static Handler sAudioWorkerHandler;
+    private static Vibrator sCachedVibrator;
+    private static AudioAttributes sGameAudioAttrs;
+    private static AudioFormat sSynthAudioFormat;
+    private static final Map<Integer, short[]> sSynthPcmCache = new HashMap<>();
+    private static final ArrayDeque<AudioTrack> sActiveSynthTracks = new ArrayDeque<>();
+
+    private static synchronized Handler getAudioWorkerHandler() {
+        if (sAudioWorkerThread == null || !sAudioWorkerThread.isAlive()) {
+            sAudioWorkerThread = new HandlerThread("PikaAudioWorker");
+            sAudioWorkerThread.start();
+            sAudioWorkerHandler = new Handler(sAudioWorkerThread.getLooper());
+        }
+        return sAudioWorkerHandler;
+    }
+
+    public static void prewarmAudioAsync(final Context ctx) {
+        if (ctx == null) return;
+        final Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        getAudioWorkerHandler().post(() -> initVoiceSoundPool(appCtx));
+    }
 
     public static synchronized void initVoiceSoundPool(Context ctx) {
         if (sVoicePoolInitialized || ctx == null) return;
@@ -1079,6 +1104,13 @@ public final class PikaNative {
     @SuppressWarnings("deprecation")
     public static void dispatchFeedback(final Context ctx, final int packedEvent) {
         if (packedEvent == 0 || ctx == null) return;
+        final Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        // Offload all Binder IPC (Vibrator), SoundPool & SynthSFX off the 72Hz OpenGL stereo render thread!
+        getAudioWorkerHandler().post(() -> dispatchFeedbackOnWorker(appCtx, packedEvent));
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void dispatchFeedbackOnWorker(final Context ctx, final int packedEvent) {
         if (!sVoicePoolInitialized) {
             initVoiceSoundPool(ctx);
         }
@@ -1094,13 +1126,15 @@ public final class PikaNative {
         // 1. Tactile Phone Haptics (skipped for type == 8 ambient roaming vocalizations)
         if (type != 8) {
             try {
-                Vibrator vib = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
-                if (vib != null && vib.hasVibrator()) {
+                if (sCachedVibrator == null) {
+                    sCachedVibrator = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
+                }
+                if (sCachedVibrator != null && sCachedVibrator.hasVibrator()) {
                     long dur = (type == 9) ? 85L : ((type == 3) ? 26L : (type == 6 ? 70L : (type == 2 ? 24L : 18L)));
                     if (Build.VERSION.SDK_INT >= 26) {
-                        vib.vibrate(VibrationEffect.createOneShot(dur, VibrationEffect.DEFAULT_AMPLITUDE));
+                        sCachedVibrator.vibrate(VibrationEffect.createOneShot(dur, VibrationEffect.DEFAULT_AMPLITUDE));
                     } else {
-                        vib.vibrate(dur);
+                        sCachedVibrator.vibrate(dur);
                     }
                 }
             } catch (Throwable ignored) {
@@ -1115,8 +1149,6 @@ public final class PikaNative {
         if (curForm != 3 && sVoicePool != null) {
             int clipIdx = selectPikachuVoiceClip(type, arg);
             if (clipIdx >= 0 && clipIdx < sVoiceSoundIds.length && sVoiceSoundIds[clipIdx] != 0 && sVoiceReady[clipIdx]) {
-                // Only major explicit overrides (Thunderbolt type==6, Cheek Electric Zap arg==102, Sumo Win arg==115,
-                // or explicit UI Action Button arg < 24 after 350ms) may interrupt an unfinished sentence!
                 boolean allowInterrupt = (type == 6) ||
                                          (type == 3 && arg == 102 && nowMs > sVoiceStartMs + 300L) ||
                                          (type == 1 && arg == 115) ||
@@ -1125,7 +1157,6 @@ public final class PikaNative {
                 boolean inTouchBreathGap   = (type == 2 && nowMs < sVoiceBusyUntilMs + 1800L);
 
                 if ((voiceStillSpeaking && !allowInterrupt) || inTouchBreathGap) {
-                    // Let Pikachu finish its current sentence completely without cutting off!
                     playedRealVoice = true;
                 } else {
                     if (voiceStillSpeaking && sActiveVoiceStream != 0) {
@@ -1154,36 +1185,38 @@ public final class PikaNative {
             return; // Keep Spirit Beast quiet during passive idle timer
         }
 
-        // If pure Pikachu voice already played and no layered electric crackle / UI chime is needed, we're done!
         boolean needLayeredElectricOrUi = (!playedRealVoice) || (type == 3) || (type == 6) || (type == 7);
         if (!needLayeredElectricOrUi) return;
 
-        final boolean voiceLayered = playedRealVoice;
+        // 3. Zero-Thread-Spawn Cached SynthSFX Playback on PikaAudioWorker!
+        playCachedSynthSfxOnWorker(type, arg, playedRealVoice);
+    }
 
-        // 3. Layered 3D Electric Spark/Thunderbolt SFX, Boss Charizard Roar/Fire/Slash & UI Crystal Chimes
-        new Thread(() -> {
-            try {
-                final int sampleRate = 24000;
+    private static void playCachedSynthSfxOnWorker(int type, int arg, boolean voiceLayered) {
+        try {
+            final int sampleRate = 24000;
+            int normArg = (type == 7) ? (arg & 7) : ((type == 9) ? (arg & 7) : (arg % 8));
+            int cacheKey = ((voiceLayered ? 1 : 0) << 16) | ((type & 0xFF) << 8) | (normArg & 0xFF);
+            short[] pcm = sSynthPcmCache.get(cacheKey);
+            if (pcm == null) {
                 final float durationSec = (type == 9)
-                        ? ((arg == 0) ? 0.78f : (arg == 1 ? 0.86f : (arg == 3 ? 0.60f : 0.44f)))
+                        ? ((normArg == 0) ? 0.78f : (normArg == 1 ? 0.86f : (normArg == 3 ? 0.60f : 0.44f)))
                         : ((type == 6) ? 0.52f : (type == 2 ? 0.34f : 0.24f));
                 final int numSamples = (int) (sampleRate * durationSec);
-                short[] pcm = new short[numSamples];
-                Random rng = new Random(arg * 131L + type * 17L);
+                pcm = new short[numSamples];
+                Random rng = new Random(normArg * 131L + type * 17L);
 
-                // Keep electric crackle slightly softer underneath Pikachu's real voice so his voice stays crystal clear!
                 final double masterGain = (voiceLayered && (type == 3 || type == 6)) ? 6800.0
                         : ((type == 9) ? 16800.0 : 13200.0);
 
                 double fireLp = 0.0;
                 for (int i = 0; i < numSamples; i++) {
                     double t = (double) i / sampleRate;
-                    double sample = 0.0;
+                    double sample;
 
                     if (type == 9) {
                         double u = t / durationSec;
-                        if (arg == 0) {
-                            // Deep Ferocious Boss Charizard Dragon Roar!
+                        if (normArg == 0) {
                             double f = (u < 0.28) ? (130.0 + 95.0 * (u / 0.28)) : (225.0 - 125.0 * ((u - 0.28) / 0.72));
                             double growl = 1.0 + 0.38 * Math.sin(2.0 * Math.PI * 34.0 * t);
                             double saw = (2.0 * ((f * t) - Math.floor(0.5 + f * t)));
@@ -1191,23 +1224,20 @@ public final class PikaNative {
                             double breath = (rng.nextDouble() * 2.0 - 1.0) * 0.35;
                             double env = Math.sin(Math.min(1.0, u) * Math.PI) * Math.min(1.0, t * 45.0);
                             sample = (0.50 * saw * growl + 0.32 * sub + 0.18 * breath) * env;
-                        } else if (arg == 1) {
-                            // Blazing Flamethrower / Great '大' Fire Blast Roaring Flame!
+                        } else if (normArg == 1) {
                             double rawN = rng.nextDouble() * 2.0 - 1.0;
                             fireLp = fireLp * 0.86 + rawN * 0.14;
                             double whoosh = Math.sin(2.0 * Math.PI * (110.0 + 55.0 * Math.sin(t * 9.0)) * t);
                             double crackle = ((i % 170) < 12) ? (rawN * 0.55) : 0.0;
                             double env = Math.sin(Math.min(1.0, u) * Math.PI) * Math.min(1.0, t * 30.0);
                             sample = (0.62 * fireLp * 2.4 + 0.22 * whoosh + 0.16 * crackle) * env;
-                        } else if (arg == 2 || arg == 4) {
-                            // Dragon Claw Slash / Super-Effective Heavy Impact Boom!
+                        } else if (normArg == 2 || normArg == 4) {
                             double sweep = 640.0 * Math.exp(-t * 9.5) + 68.0;
                             double punch = Math.sin(2.0 * Math.PI * sweep * t);
                             double crunch = (rng.nextDouble() * 2.0 - 1.0) * Math.exp(-t * 11.0);
                             double env = Math.exp(-u * 3.4) * Math.min(1.0, t * 180.0);
                             sample = (0.65 * punch + 0.35 * crunch) * env;
                         } else {
-                            // Air Slash Twin Wing-Beat Gale Blades!
                             double rawN = rng.nextDouble() * 2.0 - 1.0;
                             fireLp = fireLp * 0.72 + rawN * 0.28;
                             double blade = Math.sin(2.0 * Math.PI * (780.0 + 340.0 * Math.sin(t * 22.0)) * t);
@@ -1216,7 +1246,6 @@ public final class PikaNative {
                             sample = (0.58 * fireLp * 1.8 + 0.42 * blade) * pulse * env;
                         }
                     } else if (type == 3 || type == 6) {
-                        // Electric Cheek Zap (type 3) OR 100,000V Thunderbolt Surge (type 6)!
                         double u = t / durationSec;
                         double sweep = (type == 6) ? (420.0 + 960.0 * (1.0 - u * 0.55)) : (880.0 + 520.0 * Math.sin(t * 95.0));
                         double buzz = Math.sin(2.0 * Math.PI * sweep * t)
@@ -1225,15 +1254,13 @@ public final class PikaNative {
                         double env = Math.exp(-u * (type == 6 ? 2.5 : 5.5)) * Math.min(1.0, t * 140.0);
                         sample = (0.55 * buzz + 0.45 * spark) * env;
                     } else if (type == 7) {
-                        // Crisp UI Crystal Chime
-                        double f = 523.25 + (arg % 8) * 55.0;
+                        double f = 523.25 + (normArg % 8) * 55.0;
                         double env = Math.exp(-t * 12.0) * Math.min(1.0, t * 150.0);
                         sample = env * (0.65 * Math.sin(2.0 * Math.PI * f * t)
                                 + 0.35 * Math.sin(2.0 * Math.PI * f * 1.5 * t));
                     } else {
-                        // Ethereal Crystalline Creature Voice (used for 37-bone Non-Humanoid Spirit Beast!)
                         double u = t / durationSec;
-                        double f = 620.0 + 440.0 * Math.sin(u * Math.PI * 1.2) + ((arg % 5) * 45.0);
+                        double f = 620.0 + 440.0 * Math.sin(u * Math.PI * 1.2) + ((normArg % 5) * 45.0);
                         double env = Math.sin(Math.min(1.0, u) * Math.PI);
                         sample = env * (0.58 * Math.sin(2.0 * Math.PI * f * t)
                                 + 0.30 * Math.sin(2.0 * Math.PI * f * 1.50 * t)
@@ -1245,26 +1272,50 @@ public final class PikaNative {
                     else if (iv < -32767) iv = -32767;
                     pcm[i] = (short) iv;
                 }
-
-                AudioTrack track = new AudioTrack.Builder()
-                        .setAudioAttributes(new AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_GAME)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                                .build())
-                        .setAudioFormat(new AudioFormat.Builder()
-                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                                .setSampleRate(sampleRate)
-                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                                .build())
-                        .setBufferSizeInBytes(pcm.length * 2)
-                        .setTransferMode(AudioTrack.MODE_STATIC)
-                        .build();
-                track.write(pcm, 0, pcm.length);
-                track.play();
-                Thread.sleep((long) (durationSec * 1000) + 60L);
-                track.release();
-            } catch (Throwable ignored) {
+                if (sSynthPcmCache.size() < 48) {
+                    sSynthPcmCache.put(cacheKey, pcm);
+                }
             }
-        }, "PikaSynthSFX").start();
+
+            // Cap concurrent static AudioTracks to <= 3 so AudioFlinger tracks can never be exhausted!
+            while (sActiveSynthTracks.size() >= 3) {
+                AudioTrack oldest = sActiveSynthTracks.pollFirst();
+                if (oldest != null) {
+                    try { oldest.stop(); } catch (Throwable ignored) {}
+                    try { oldest.release(); } catch (Throwable ignored) {}
+                }
+            }
+
+            if (sGameAudioAttrs == null) {
+                sGameAudioAttrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_GAME)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build();
+            }
+            if (sSynthAudioFormat == null) {
+                sSynthAudioFormat = new AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build();
+            }
+
+            final AudioTrack track = new AudioTrack.Builder()
+                    .setAudioAttributes(sGameAudioAttrs)
+                    .setAudioFormat(sSynthAudioFormat)
+                    .setBufferSizeInBytes(pcm.length * 2)
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build();
+            track.write(pcm, 0, pcm.length);
+            track.play();
+            sActiveSynthTracks.addLast(track);
+
+            long releaseDelayMs = (pcm.length * 1000L) / sampleRate + 80L;
+            getAudioWorkerHandler().postDelayed(() -> {
+                sActiveSynthTracks.remove(track);
+                try { track.release(); } catch (Throwable ignored) {}
+            }, releaseDelayMs);
+        } catch (Throwable ignored) {
+        }
     }
 }

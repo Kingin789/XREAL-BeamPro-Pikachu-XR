@@ -6574,6 +6574,24 @@ static void start_enemy_battle_move_locked() {
 // Handles BOTH Bare-Hand Card Clicks AND Voice Command Next-Turn Scheduling!
 static void queue_or_cast_battle_move_locked(int move_id, bool from_voice) {
     if (!g_state.battle_active) return;
+    if (move_id == 98) {
+        // Voice "退出对战" / "结束对战" -> return cleanly to companion mode!
+        Vec3 head_p   = {g_state.head_pose.m[12], g_state.head_pose.m[13], g_state.head_pose.m[14]};
+        Vec3 gaze_fwd = v3_norm({-g_state.head_pose.m[8], -g_state.head_pose.m[9], -g_state.head_pose.m[10]});
+        stop_pokemon_battle_locked(head_p, gaze_fwd);
+        return;
+    }
+    if (move_id == 97) {
+        // Voice "皮卡丘加油" -> Pikachu cheers back enthusiastically without overwriting queued move!
+        g_state.pending_event_type = 1;
+        g_state.pending_event_arg  = 100;
+        for (int k = 0; k < 5; ++k) {
+            float a = next_rand01_locked() * 2.0f * PI_F;
+            spawn_particle_locked(1, v3_add(g_state.zone_head_crown, {0, 0.03f, 0}),
+                                  {cosf(a) * 0.10f, 0.14f, sinf(a) * 0.10f}, 0.014f, 1.0f);
+        }
+        return;
+    }
     if (move_id == 99) {
         // Voice "再来一局" / "复活" during Victory or Defeat!
         if (g_state.battle_phase == BPHASE_VICTORY || g_state.battle_phase == BPHASE_DEFEAT) {

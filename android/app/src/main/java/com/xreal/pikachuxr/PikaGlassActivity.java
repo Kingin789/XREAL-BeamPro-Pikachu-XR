@@ -132,6 +132,7 @@ public class PikaGlassActivity extends Activity implements GLSurfaceView.Rendere
     protected void onCreate(Bundle savedInstanceState) {
         PikaNative.injectHexagonDspEnv(this);
         PikaNative.ensureLoaded(this);
+        PikaNative.prewarmAudioAsync(this);
 
         super.onCreate(savedInstanceState);
         sInstance = this;
