@@ -1,0 +1,11 @@
+# Generated build outputs (regenerated automatically by build_apk.ps1)
+*.apk
+dist/
+backups/
+__pycache__/
+*.pyc
+android/app/src/main/jniLibs/arm64-v8a/libpikachu_mr.so
+android/app/src/main/assets/models/*.pkmr
+android/app/src/main/assets/textures/*.png
+android/app/src/main/assets/voices/*.wav
+raw_nonhumanoid/electro_spirit_unrigged.obj
