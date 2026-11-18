@@ -1117,7 +1117,7 @@ static void verify_nr_plane_api_abi() {
 // ============================================================================
 static const int NUM_ANIMS       = 24;
 static const int NUM_BUTTONS     = 13;
-static const int NUM_BANNERS     = 48;
+static const int NUM_BANNERS     = 49;
 static const int NUM_WRIST_BTNS  = 4;
 static const int NUM_CHAR_TEX    = 16;
 static const int NUM_BATTLE_TEX  = 15;
@@ -1579,6 +1579,9 @@ struct AppState {
     // Autonomous Living Idle & Palm-Perch Micro-Behavior Director State
     int   idle_habit         = HABIT_SQUIRREL_QUAD_PERCH;
     int   prev_idle_habit    = HABIT_SQUIRREL_QUAD_PERCH;
+    int   recent_habits[3]   = {-1, -1, -1};
+    int   last_pet_variant   = -1;
+    int   last_cuddle_variant= -1;
     int   habit_subvariant   = 1;
     float habit_time         = 0.0f;
     float prev_habit_time    = 0.0f;
@@ -1609,6 +1612,17 @@ struct AppState {
     bool  side_palm_rolled_once   = false;
     float side_cuddle_cooldown    = 0.0f;
     Vec3  side_cuddle_target      = {0, 0, 0};
+
+    // Subtle 6DoF Companion Micro-Interactions (Head-Tilt Mirroring & Calm Mutual Gaze Warmth)
+    float mirror_tilt_hold        = 0.0f;
+    float mirror_tilt_blend       = 0.0f;
+    float mirror_tilt_angle       = 0.0f;
+    float mirror_tilt_voice_cd    = 0.0f;
+    bool  mirror_tilt_announced   = false;
+    float mutual_gaze_hold        = 0.0f;
+    float mutual_gaze_active_tmr  = 0.0f;
+    float mutual_gaze_blend       = 0.0f;
+    float mutual_gaze_cd          = 12.0f;
 
     // Finger Sumo / Strength-Pushing Contest State ("推你的手来比力气")
     float sumo_strain        = 0.0f;
@@ -5831,6 +5845,45 @@ static void solve_skeleton_and_zones_locked(float dt, Vec3 gaze_target_world) {
         cur_p = blend_char_pose(cur_p, cud, cw);
     }
 
+    // 2E. 6DoF Head-Tilt Mirroring ("歪头模仿你") & Mutual Eye-Contact Warmth ("温柔注视回应")
+    if (g_state.mirror_tilt_blend > 0.02f) {
+        float mw   = smoothstepf(0.0f, 1.0f, g_state.mirror_tilt_blend);
+        float roll = g_state.mirror_tilt_angle * mw;
+        float tw   = sinf(g_state.real_time * 9.0f) * 0.045f * mw;
+        cur_p.spine2_rot.z += roll * 0.24f;
+        cur_p.head_rot.z    = clampf(cur_p.head_rot.z + roll, -0.58f, 0.58f);
+        cur_p.head_rot.x   -= 0.06f * mw;
+        // Asymmetric curious ear perk!
+        for (int k = 0; k < 3; ++k) {
+            if (roll < 0.0f) {
+                cur_p.lear_rot[k].z -= (0.16f + tw) * mw;
+                cur_p.rear_rot[k].z -= 0.06f * mw;
+            } else {
+                cur_p.rear_rot[k].z += (0.16f + tw) * mw;
+                cur_p.lear_rot[k].z += 0.06f * mw;
+            }
+        }
+        if (mw > 0.45f) {
+            cur_p.eye_tile   = EYE_NORMAL;
+            cur_p.mouth_tile = (fabsf(roll) > 0.28f) ? MOUTH_SURPRISE_O : MOUTH_CAT_SMILE;
+        }
+    } else if (g_state.mutual_gaze_blend > 0.02f) {
+        float gw  = smoothstepf(0.0f, 1.0f, g_state.mutual_gaze_blend);
+        float sw  = sinf(g_state.real_time * 4.6f);
+        cur_p.head_rot.z += sw * 0.09f * gw;
+        cur_p.rarm_rot    = v3_lerp(cur_p.rarm_rot, {-0.48f, 0.36f, -0.10f + sw * 0.08f}, gw * 0.65f);
+        for (int k = 0; k < 3; ++k) {
+            cur_p.lear_rot[k].z += fmaxf(0.0f, sw) * 0.14f * gw;
+            cur_p.tail_rot[k].y += sinf(g_state.real_time * 7.5f - k * 0.4f) * 0.20f * gw;
+        }
+        if (gw > 0.40f) {
+            cur_p.eye_tile   = EYE_HAPPY;
+            cur_p.mouth_tile = MOUTH_CAT_SMILE;
+            cur_p.cheek_tile = CHEEK_WARM_BLUSH;
+            cur_p.cheek_glow = fmaxf(cur_p.cheek_glow, 0.36f * gw);
+        }
+    }
+
     if (g_state.cheek_zap_timer > 0.0f) {
         cur_p.eye_tile   = EYE_WINCE;
         cur_p.mouth_tile = MOUTH_OPEN_SMILE;
@@ -7400,35 +7453,48 @@ static void advance_next_idle_habit_locked(bool on_palm, bool hand_very_steady) 
     g_state.habit_sleep_voiced  = false;
     g_state.habit_fx_timer      = 0.6f;
 
-    // Natural Squirrel/Mouse Pet Rhythm: alternate between calm all-fours gazing & rich squirrel/idle skits!
+    // Natural Squirrel/Mouse Pet Rhythm + 3-Slot Anti-Ping-Pong History Ring!
     int next_h = prev_h;
     if (prev_h != HABIT_GENTLE_GAZE_YOU && prev_h != HABIT_SQUIRREL_QUAD_PERCH &&
-        next_rand01_locked() < (on_palm ? 0.55f : 0.62f)) {
+        next_rand01_locked() < (on_palm ? 0.52f : 0.58f)) {
         next_h = (next_rand01_locked() < 0.55f) ? HABIT_SQUIRREL_QUAD_PERCH : HABIT_GENTLE_GAZE_YOU;
     } else {
-        for (int tries = 0; tries < 8 && next_h == prev_h; ++tries) {
+        for (int tries = 0; tries < 14; ++tries) {
             float r = next_rand01_locked();
+            int cand = prev_h;
             if (on_palm) {
-                if      (r < 0.22f) next_h = HABIT_SQUIRREL_QUAD_PERCH;
-                else if (r < 0.40f) next_h = HABIT_QUAD_SCAMPER_SNIFF;
-                else if (r < 0.53f) next_h = HABIT_PALM_STROLL_PEEK;
-                else if (r < 0.65f) next_h = hand_very_steady ? HABIT_DROWSY_YAWN_NAP : HABIT_MICRO_EXPRESSIONS;
-                else if (r < 0.74f) next_h = HABIT_MICRO_EXPRESSIONS;
-                else if (r < 0.82f) next_h = HABIT_GUIDE_LOOK_AHEAD;
-                else if (r < 0.89f) next_h = HABIT_GROOM_FACE_EARS;
-                else if (r < 0.95f) next_h = HABIT_GROOM_BELLY_TAIL;
-                else                next_h = HABIT_SIT_DANGLE_HUM;
+                if      (r < 0.20f) cand = HABIT_SQUIRREL_QUAD_PERCH;
+                else if (r < 0.38f) cand = HABIT_QUAD_SCAMPER_SNIFF;
+                else if (r < 0.51f) cand = HABIT_PALM_STROLL_PEEK;
+                else if (r < 0.63f) cand = hand_very_steady ? HABIT_DROWSY_YAWN_NAP : HABIT_MICRO_EXPRESSIONS;
+                else if (r < 0.72f) cand = HABIT_MICRO_EXPRESSIONS;
+                else if (r < 0.80f) cand = HABIT_GUIDE_LOOK_AHEAD;
+                else if (r < 0.87f) cand = HABIT_GROOM_FACE_EARS;
+                else if (r < 0.94f) cand = HABIT_GROOM_BELLY_TAIL;
+                else                cand = HABIT_SIT_DANGLE_HUM;
             } else {
-                if      (r < 0.24f) next_h = HABIT_SQUIRREL_QUAD_PERCH;
-                else if (r < 0.44f) next_h = HABIT_QUAD_SCAMPER_SNIFF;
-                else if (r < 0.56f) next_h = HABIT_MICRO_EXPRESSIONS;
-                else if (r < 0.68f) next_h = HABIT_LOOK_AROUND_SCAN;
-                else if (r < 0.78f) next_h = HABIT_GUIDE_LOOK_AHEAD;
-                else if (r < 0.87f) next_h = HABIT_GROOM_FACE_EARS;
-                else if (r < 0.94f) next_h = HABIT_GROOM_BELLY_TAIL;
-                else                next_h = HABIT_DROWSY_YAWN_NAP;
+                if      (r < 0.22f) cand = HABIT_SQUIRREL_QUAD_PERCH;
+                else if (r < 0.42f) cand = HABIT_QUAD_SCAMPER_SNIFF;
+                else if (r < 0.55f) cand = HABIT_MICRO_EXPRESSIONS;
+                else if (r < 0.67f) cand = HABIT_LOOK_AROUND_SCAN;
+                else if (r < 0.77f) cand = HABIT_GUIDE_LOOK_AHEAD;
+                else if (r < 0.86f) cand = HABIT_GROOM_FACE_EARS;
+                else if (r < 0.93f) cand = HABIT_GROOM_BELLY_TAIL;
+                else                cand = HABIT_DROWSY_YAWN_NAP;
             }
+            bool in_recent = (cand == prev_h) ||
+                             (tries < 10 && cand != HABIT_SQUIRREL_QUAD_PERCH &&
+                              (cand == g_state.recent_habits[0] ||
+                               cand == g_state.recent_habits[1] ||
+                               cand == g_state.recent_habits[2]));
+            next_h = cand;
+            if (!in_recent) break;
         }
+    }
+    if (next_h != HABIT_SQUIRREL_QUAD_PERCH && next_h != HABIT_GENTLE_GAZE_YOU) {
+        g_state.recent_habits[2] = g_state.recent_habits[1];
+        g_state.recent_habits[1] = g_state.recent_habits[0];
+        g_state.recent_habits[0] = next_h;
     }
     g_state.idle_habit = next_h;
 
@@ -7564,6 +7630,9 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
     if (g_state.fetch_handoff_cd > 0.0f)         g_state.fetch_handoff_cd -= dt;
     if (g_state.perch_switch_cd > 0.0f)          g_state.perch_switch_cd -= dt;
     if (g_state.side_cuddle_cooldown > 0.0f)     g_state.side_cuddle_cooldown -= dt;
+    if (g_state.mirror_tilt_voice_cd > 0.0f)     g_state.mirror_tilt_voice_cd -= dt;
+    if (g_state.mutual_gaze_cd > 0.0f)           g_state.mutual_gaze_cd -= dt;
+    if (g_state.mutual_gaze_active_tmr > 0.0f)   g_state.mutual_gaze_active_tmr -= dt;
     if (g_state.aff_switch_blend < 1.0f)         g_state.aff_switch_blend = fminf(1.0f, g_state.aff_switch_blend + dt * 2.8f);
     g_state.belly_laugh_blend += (((g_state.belly_laugh_tmr > 0.0f) ? 1.0f : 0.0f) - g_state.belly_laugh_blend) * fminf(1.0f, dt * 5.2f);
     if (g_state.palm_summon_armed) {
@@ -8198,7 +8267,10 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                     // 58% probability: Pikachu scoots over & nuzzles its cheek sweetly into your 2nd upward palm!
                     g_state.side_cuddle_active   = true;
                     g_state.side_cuddle_hand     = oh;
-                    g_state.side_cuddle_variant  = ((int)(next_rand01_locked() * 3.0f)) % 3;
+                    int next_cv = ((int)(next_rand01_locked() * 3.0f)) % 3;
+                    if (next_cv == g_state.last_cuddle_variant) next_cv = (next_cv + 1) % 3;
+                    g_state.last_cuddle_variant  = next_cv;
+                    g_state.side_cuddle_variant  = next_cv;
                     g_state.side_cuddle_timer    = 0.0f;
                     g_state.side_cuddle_max_dur  = 5.6f + next_rand01_locked() * 2.2f;
                     g_state.side_cuddle_target   = ohd.palm_center;
@@ -8851,7 +8923,10 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                     g_state.touch_lock_hand     = h;
                     g_state.touch_lock_timer    = 2.5f;
                     g_state.touch_contact_grace = 0.34f;
-                    g_state.head_pet_variant    = ((int)(next_rand01_locked() * 3.0f)) % 3;
+                    int next_pv = ((int)(next_rand01_locked() * 3.0f)) % 3;
+                    if (next_pv == g_state.last_pet_variant) next_pv = (next_pv + 1) % 3;
+                    g_state.last_pet_variant    = next_pv;
+                    g_state.head_pet_variant    = next_pv;
                     g_state.head_variant_tmr    = 0.0f;
                     petting_this_frame          = true;
                     g_state.manual_action_hold_timer = fmaxf(g_state.manual_action_hold_timer, 2.5f);
@@ -9406,6 +9481,75 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
 
     // Keep palms 100% clean (Feed & Ball live exclusively inside the fixed top ▼ small triangle button!)
     g_state.wrist_menu_open = false;
+
+    // Subtle 6DoF Companion Micro-Interactions (Head-Tilt Mirroring & Calm Mutual Eye-Contact Warmth)
+    bool calm_companion_idle = !is_mono_phone && g_state.has_6dof_pose && !g_state.battle_active &&
+                               !sleeping_in_habit && !petting_this_frame && frame_aff_mode == AFF_NONE &&
+                               g_state.aff_blend < 0.05f && !g_state.side_cuddle_active &&
+                               g_state.fetch_state == FETCH_NONE && !g_state.berry_active &&
+                               !g_state.grab_one_hand && !g_state.grab_two_hands &&
+                               (!g_state.spatial_pet_mode ||
+                                g_state.pet_loco_state == PET_SURFACE_IDLE ||
+                                g_state.pet_loco_state == PET_ON_HAND);
+    bool want_mirror_tilt = false;
+    if (calm_companion_idle) {
+        Vec3 head_to_pika = v3_sub(char_center, head_p);
+        float d_pika = v3_len(head_to_pika);
+        Vec3 dir_to_pika = (d_pika > 0.05f) ? v3_scale(head_to_pika, 1.0f / d_pika) : gaze_fwd;
+        float look_align = v3_dot(gaze_fwd, dir_to_pika);
+        float pika_facing_you = v3_dot(get_char_front_world(), v3_scale(dir_to_pika, -1.0f));
+        float user_roll = raw_right.y; // >0 = left head tilt, <0 = right head tilt
+
+        if (look_align > 0.78f && pika_facing_you > 0.50f && fabsf(user_roll) > 0.24f) {
+            g_state.mirror_tilt_hold += dt;
+            if (g_state.mirror_tilt_hold >= 0.42f) {
+                want_mirror_tilt = true;
+                float tgt_ang = clampf(user_roll * 1.15f, -0.46f, 0.46f);
+                g_state.mirror_tilt_angle += (tgt_ang - g_state.mirror_tilt_angle) * fminf(1.0f, dt * 8.5f);
+                if (!g_state.mirror_tilt_announced) {
+                    g_state.mirror_tilt_announced = true;
+                    if (user_roll < 0.0f) g_state.spring_lear.vz -= 2.4f;
+                    else                  g_state.spring_rear.vz += 2.4f;
+                    if (g_state.mirror_tilt_voice_cd <= 0.0f) {
+                        g_state.mirror_tilt_voice_cd = 18.0f;
+                        set_banner_locked(48, 2.6f);
+                        if (g_state.pending_event_type == 0 && g_state.touch_sfx_cooldown <= 0.0f) {
+                            g_state.pending_event_type = 1;
+                            g_state.pending_event_arg  = 13; // Curious "Pi... ka?"
+                            g_state.ambient_pika_timer = 28.0f;
+                        }
+                    }
+                }
+            }
+        } else if (fabsf(user_roll) < 0.16f || look_align < 0.68f) {
+            g_state.mirror_tilt_hold = 0.0f;
+            g_state.mirror_tilt_announced = false;
+        }
+
+        // Quiet Mutual Gaze Warmth: steady close eye contact (~4.5s) -> warm happy squint & tiny heart!
+        if (!want_mirror_tilt && look_align > 0.88f && pika_facing_you > 0.60f && d_pika < 1.05f &&
+            fabsf(user_roll) < 0.18f && g_state.mutual_gaze_cd <= 0.0f) {
+            g_state.mutual_gaze_hold += dt;
+            if (g_state.mutual_gaze_hold >= 4.5f) {
+                g_state.mutual_gaze_hold       = 0.0f;
+                g_state.mutual_gaze_active_tmr = 2.2f;
+                g_state.mutual_gaze_cd         = 26.0f + next_rand01_locked() * 8.0f;
+                for (int k = 0; k < 2; ++k) {
+                    Vec3 hp = v3_add(g_state.zone_head_crown, {(k == 0 ? -0.02f : 0.02f), 0.03f, 0.0f});
+                    spawn_particle_locked(1, hp, {(next_rand01_locked() - 0.5f) * 0.03f, 0.065f, 0.0f}, 0.012f, 1.3f);
+                }
+            }
+        } else {
+            g_state.mutual_gaze_hold = fmaxf(0.0f, g_state.mutual_gaze_hold - dt * 1.5f);
+        }
+    } else {
+        g_state.mirror_tilt_hold = 0.0f;
+        g_state.mirror_tilt_announced = false;
+        g_state.mutual_gaze_hold = 0.0f;
+        g_state.mutual_gaze_active_tmr = 0.0f;
+    }
+    g_state.mirror_tilt_blend += ((want_mirror_tilt ? 1.0f : 0.0f) - g_state.mirror_tilt_blend) * fminf(1.0f, dt * 6.5f);
+    g_state.mutual_gaze_blend += (((g_state.mutual_gaze_active_tmr > 0.0f) ? 1.0f : 0.0f) - g_state.mutual_gaze_blend) * fminf(1.0f, dt * 5.0f);
 
     // Solve Skeleton + Springs + IK + World Touch Anchors!
     solve_skeleton_and_zones_locked(dt, gaze_ik_target);
