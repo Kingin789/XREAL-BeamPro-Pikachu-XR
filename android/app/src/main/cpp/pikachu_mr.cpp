@@ -1832,6 +1832,144 @@ struct AppState {
 static AppState g_state;
 static SkinnedModel g_models[NUM_MODELS];
 
+struct PikaFeelConfig {
+    float surface_pikachu_scale         = 0.66f;
+    float palm_pikachu_scale            = 0.24f;
+    float anim_crossfade_speed          = 3.8f;
+    float habit_crossfade_speed         = 2.4f;
+    float gaze_ik_speed                 = 6.5f;
+    float ear_tail_spring_stiffness     = 210.0f;
+    float ear_tail_spring_damping       = 9.2f;
+    float tail_anti_clip_gain           = 0.56f;
+
+    float hand_occlusion_grace_sec      = 0.085f;
+    float pinch_enter_dist_m            = 0.033f;
+    float pinch_exit_dist_m             = 0.046f;
+    float ui_top_hud_dist_m             = 0.52f;
+    float ui_direct_poke_radius_m       = 0.038f;
+    float ui_poke_rearm_dist_m          = 0.056f;
+    float ui_button_cooldown_sec        = 0.45f;
+
+    float touch_session_lock_sec        = 2.50f;
+    float touch_contact_grace_sec       = 0.34f;
+    float touch_rearm_cooldown_sec      = 0.34f;
+    float sumo_intent_hold_sec          = 0.38f;
+    float touch_voice_cooldown_min_sec  = 4.2f;
+    float ambient_pika_interval_min_sec = 26.0f;
+    float ambient_pika_interval_rand_sec= 14.0f;
+
+    float palm_summon_hold_sec          = 0.44f;
+    float palm_flip_jump_off_sec        = 0.48f;
+    float side_cuddle_steady_hold_sec   = 0.52f;
+    float side_cuddle_trigger_prob      = 0.58f;
+    float side_cuddle_abort_hand_speed  = 0.19f;
+    float side_cuddle_cooldown_min_sec  = 15.0f;
+
+    float head_tilt_mirror_hold_sec     = 0.42f;
+    float head_tilt_mirror_cooldown_sec = 18.0f;
+    float mutual_gaze_hold_sec          = 4.5f;
+    float mutual_gaze_cooldown_sec      = 26.0f;
+
+    float battle_ui_dist_m              = 0.54f;
+    float battle_pika_max_hp            = 180.0f;
+    float battle_charizard_max_hp       = 260.0f;
+    float battle_shiny_charizard_max_hp = 310.0f;
+    float battle_pika_damage_scale      = 1.00f;
+    float battle_enemy_damage_scale     = 1.00f;
+};
+
+static PikaFeelConfig g_feel;
+
+static void apply_feel_config_text_locked(const char* text) {
+    if (!text) return;
+    int applied = 0;
+    const char* p = text;
+    while (*p) {
+        const char* line_end = p;
+        while (*line_end && *line_end != '\n' && *line_end != '\r') ++line_end;
+        // Trim leading whitespace
+        const char* s = p;
+        while (s < line_end && (*s == ' ' || *s == '\t')) ++s;
+        if (s < line_end && *s != '#' && *s != ';' && *s != '[') {
+            const char* eq = s;
+            while (eq < line_end && *eq != '=') ++eq;
+            if (eq < line_end) {
+                const char* ke = eq;
+                while (ke > s && (ke[-1] == ' ' || ke[-1] == '\t')) --ke;
+                size_t klen = (size_t)(ke - s);
+                const char* vs = eq + 1;
+                while (vs < line_end && (*vs == ' ' || *vs == '\t')) ++vs;
+                if (klen > 0 && klen < 63 && vs < line_end) {
+                    char key[64] = {0};
+                    char val_buf[64] = {0};
+                    memcpy(key, s, klen);
+                    size_t vlen = (size_t)(line_end - vs);
+                    if (vlen > 62) vlen = 62;
+                    memcpy(val_buf, vs, vlen);
+                    // Strip inline comment if any
+                    for (size_t i = 0; i < vlen; ++i) {
+                        if (val_buf[i] == '#' || val_buf[i] == ';') { val_buf[i] = '\0'; break; }
+                    }
+                    char* endptr = nullptr;
+                    float v = strtof(val_buf, &endptr);
+                    if (endptr != val_buf) {
+                        applied++;
+                        if      (strcmp(key, "surface_pikachu_scale") == 0)         g_feel.surface_pikachu_scale         = clampf(v, 0.30f, 1.35f);
+                        else if (strcmp(key, "palm_pikachu_scale") == 0)            g_feel.palm_pikachu_scale            = clampf(v, 0.14f, 0.42f);
+                        else if (strcmp(key, "anim_crossfade_speed") == 0)          g_feel.anim_crossfade_speed          = clampf(v, 1.2f, 12.0f);
+                        else if (strcmp(key, "habit_crossfade_speed") == 0)         g_feel.habit_crossfade_speed         = clampf(v, 0.8f,  8.0f);
+                        else if (strcmp(key, "gaze_ik_speed") == 0)                 g_feel.gaze_ik_speed                 = clampf(v, 1.5f, 16.0f);
+                        else if (strcmp(key, "ear_tail_spring_stiffness") == 0)     g_feel.ear_tail_spring_stiffness     = clampf(v, 80.0f, 420.0f);
+                        else if (strcmp(key, "ear_tail_spring_damping") == 0)       g_feel.ear_tail_spring_damping       = clampf(v, 4.0f,  22.0f);
+                        else if (strcmp(key, "tail_anti_clip_gain") == 0)           g_feel.tail_anti_clip_gain           = clampf(v, 0.20f, 0.95f);
+                        else if (strcmp(key, "hand_occlusion_grace_sec") == 0)      g_feel.hand_occlusion_grace_sec      = clampf(v, 0.0f,  0.25f);
+                        else if (strcmp(key, "pinch_enter_dist_m") == 0)            g_feel.pinch_enter_dist_m            = clampf(v, 0.018f, 0.048f);
+                        else if (strcmp(key, "pinch_exit_dist_m") == 0)             g_feel.pinch_exit_dist_m             = clampf(v, 0.030f, 0.075f);
+                        else if (strcmp(key, "ui_top_hud_dist_m") == 0)             g_feel.ui_top_hud_dist_m             = clampf(v, 0.38f, 0.78f);
+                        else if (strcmp(key, "ui_direct_poke_radius_m") == 0)       g_feel.ui_direct_poke_radius_m       = clampf(v, 0.022f, 0.060f);
+                        else if (strcmp(key, "ui_poke_rearm_dist_m") == 0)          g_feel.ui_poke_rearm_dist_m          = clampf(v, 0.040f, 0.100f);
+                        else if (strcmp(key, "ui_button_cooldown_sec") == 0)        g_feel.ui_button_cooldown_sec        = clampf(v, 0.18f, 1.50f);
+                        else if (strcmp(key, "touch_session_lock_sec") == 0)        g_feel.touch_session_lock_sec        = clampf(v, 0.80f, 6.00f);
+                        else if (strcmp(key, "touch_contact_grace_sec") == 0)       g_feel.touch_contact_grace_sec       = clampf(v, 0.10f, 1.00f);
+                        else if (strcmp(key, "touch_rearm_cooldown_sec") == 0)      g_feel.touch_rearm_cooldown_sec      = clampf(v, 0.08f, 1.50f);
+                        else if (strcmp(key, "sumo_intent_hold_sec") == 0)          g_feel.sumo_intent_hold_sec          = clampf(v, 0.18f, 1.20f);
+                        else if (strcmp(key, "touch_voice_cooldown_min_sec") == 0)  g_feel.touch_voice_cooldown_min_sec  = clampf(v, 1.50f, 15.0f);
+                        else if (strcmp(key, "ambient_pika_interval_min_sec") == 0) g_feel.ambient_pika_interval_min_sec = clampf(v, 10.0f, 180.0f);
+                        else if (strcmp(key, "ambient_pika_interval_rand_sec") == 0)g_feel.ambient_pika_interval_rand_sec= clampf(v, 2.0f,  90.0f);
+                        else if (strcmp(key, "palm_summon_hold_sec") == 0)          g_feel.palm_summon_hold_sec          = clampf(v, 0.20f, 1.20f);
+                        else if (strcmp(key, "palm_flip_jump_off_sec") == 0)        g_feel.palm_flip_jump_off_sec        = clampf(v, 0.22f, 1.50f);
+                        else if (strcmp(key, "side_cuddle_steady_hold_sec") == 0)   g_feel.side_cuddle_steady_hold_sec   = clampf(v, 0.20f, 1.50f);
+                        else if (strcmp(key, "side_cuddle_trigger_prob") == 0)      g_feel.side_cuddle_trigger_prob      = clampf(v, 0.0f,  1.0f);
+                        else if (strcmp(key, "side_cuddle_abort_hand_speed") == 0)  g_feel.side_cuddle_abort_hand_speed  = clampf(v, 0.08f, 0.50f);
+                        else if (strcmp(key, "side_cuddle_cooldown_min_sec") == 0)  g_feel.side_cuddle_cooldown_min_sec  = clampf(v, 4.0f,  60.0f);
+                        else if (strcmp(key, "head_tilt_mirror_hold_sec") == 0)     g_feel.head_tilt_mirror_hold_sec     = clampf(v, 0.18f, 2.00f);
+                        else if (strcmp(key, "head_tilt_mirror_cooldown_sec") == 0) g_feel.head_tilt_mirror_cooldown_sec = clampf(v, 5.0f,  90.0f);
+                        else if (strcmp(key, "mutual_gaze_hold_sec") == 0)          g_feel.mutual_gaze_hold_sec          = clampf(v, 1.5f,  15.0f);
+                        else if (strcmp(key, "mutual_gaze_cooldown_sec") == 0)      g_feel.mutual_gaze_cooldown_sec      = clampf(v, 8.0f, 120.0f);
+                        else if (strcmp(key, "battle_ui_dist_m") == 0)              g_feel.battle_ui_dist_m              = clampf(v, 0.40f, 0.78f);
+                        else if (strcmp(key, "battle_pika_max_hp") == 0)            g_feel.battle_pika_max_hp            = clampf(v, 60.0f, 800.0f);
+                        else if (strcmp(key, "battle_charizard_max_hp") == 0)       g_feel.battle_charizard_max_hp       = clampf(v, 80.0f, 900.0f);
+                        else if (strcmp(key, "battle_shiny_charizard_max_hp") == 0) g_feel.battle_shiny_charizard_max_hp = clampf(v, 90.0f, 1200.0f);
+                        else if (strcmp(key, "battle_pika_damage_scale") == 0)      g_feel.battle_pika_damage_scale      = clampf(v, 0.30f, 4.00f);
+                        else if (strcmp(key, "battle_enemy_damage_scale") == 0)     g_feel.battle_enemy_damage_scale     = clampf(v, 0.25f, 4.00f);
+                    }
+                }
+            }
+        }
+        p = line_end;
+        while (*p == '\n' || *p == '\r') ++p;
+    }
+    if (g_feel.pinch_exit_dist_m < g_feel.pinch_enter_dist_m + 0.006f) {
+        g_feel.pinch_exit_dist_m = g_feel.pinch_enter_dist_m + 0.006f;
+    }
+    if (g_feel.ui_poke_rearm_dist_m < g_feel.ui_direct_poke_radius_m + 0.012f) {
+        g_feel.ui_poke_rearm_dist_m = g_feel.ui_direct_poke_radius_m + 0.012f;
+    }
+    g_state.surface_base_scale = g_feel.surface_pikachu_scale;
+    LOGI("Loaded pika_feel_config.ini (%d keys applied, surface_scale=%.2f, palm_scale=%.2f)",
+         applied, g_feel.surface_pikachu_scale, g_feel.palm_pikachu_scale);
+}
+
 // ============================================================================
 // 4. OpenGL ES 3.0 Shaders, Procedural Primitives & PKMR GPU Uploader
 // ============================================================================
@@ -3210,7 +3348,7 @@ static void poll_nrsdk_tracking_locked(float dt) {
                 const RawHandPkt& pk = pkts[pi];
                 HandData& hd = g_state.hands[slot];
                 hd.tracked = true;
-                hd.lost_grace_tmr = 0.085f; // ~6 frames @ 72Hz short occlusion coasting
+                hd.lost_grace_tmr = g_feel.hand_occlusion_grace_sec; // ~6 frames @ 72Hz short occlusion coasting
                 hd.hand_type = slot;
                 hd.sdk_gesture = pk.gtype;
                 hd.joint_count = pk.jcount;
@@ -3366,8 +3504,8 @@ static void poll_nrsdk_tracking_locked(float dt) {
 
                     hd.pinch_dist = v3_dist(hd.thumb_tip, hd.index_tip);
                     bool was_pinch = hd.pinching;
-                    if (!was_pinch && hd.pinch_dist < 0.033f && !all_four_fist) hd.pinching = true;
-                    else if (was_pinch && hd.pinch_dist > 0.046f) hd.pinching = false;
+                    if (!was_pinch && hd.pinch_dist < g_feel.pinch_enter_dist_m && !all_four_fist) hd.pinching = true;
+                    else if (was_pinch && hd.pinch_dist > g_feel.pinch_exit_dist_m) hd.pinching = false;
 
                     hd.just_pinched  = (hd.pinching && !was_pinch);
                     hd.just_released = (!hd.pinching && was_pinch);
@@ -4000,7 +4138,7 @@ static void trigger_jump_to_hand_locked(int hand_idx) {
     g_state.jump_start_pos    = g_state.char_pos;
     g_state.jump_end_pos      = p1;
     g_state.jump_start_scale  = g_state.char_scale;
-    g_state.jump_target_scale = 0.24f; // ~12.3cm adorable palm-sized Pikachu!
+    g_state.jump_target_scale = g_feel.palm_pikachu_scale; // ~12.3cm adorable palm-sized Pikachu!
     g_state.jump_arc_height   = clampf(0.18f + dh * 0.20f + fmaxf(0.0f, dy) * 0.30f, 0.16f, 0.52f);
 
     g_state.pet_loco_state    = PET_JUMP_PREP;
@@ -5464,8 +5602,8 @@ static CharPose blend_char_pose(const CharPose& a, const CharPose& b, float t) {
 }
 
 static void step_spring_2d(SpringChain2D& s, float impulse_x, float impulse_z, float dt) {
-    const float k = 210.0f;
-    const float damp = 9.2f;
+    const float k = g_feel.ear_tail_spring_stiffness;
+    const float damp = g_feel.ear_tail_spring_damping;
     s.vx += (impulse_x - k * s.x - damp * s.vx) * dt;
     s.vz += (impulse_z - k * s.z - damp * s.vz) * dt;
     s.x = clampf(s.x + s.vx * dt, -0.45f, 0.45f);
@@ -5631,7 +5769,7 @@ static void solve_skeleton_and_zones_locked(float dt, Vec3 gaze_target_world) {
             target_ik.x = clampf(-atan2f(ly, lz), max_up_pitch, 0.30f);
         }
     }
-    g_state.gaze_rot_smooth = v3_lerp(g_state.gaze_rot_smooth, target_ik, fminf(1.0f, dt * 6.5f));
+    g_state.gaze_rot_smooth = v3_lerp(g_state.gaze_rot_smooth, target_ik, fminf(1.0f, dt * g_feel.gaze_ik_speed));
     if (g_state.spatial_pet_mode) {
         float ik_scale = (cur_p.waist_rot.x > 0.35f) ? 0.42f : 1.0f;
         cur_p.spine1_rot.x += g_state.gaze_rot_smooth.x * 0.20f * ik_scale;
@@ -5934,9 +6072,10 @@ static void solve_skeleton_and_zones_locked(float dt, Vec3 gaze_target_world) {
     //     counter-pitch the tail backward (-X) so the lightning tail NEVER clips into back or head!
     float body_fwd_pitch = fmaxf(0.0f, cur_p.waist_rot.x + cur_p.hips_rot.x + fmaxf(0.0f, cur_p.spine1_rot.x) * 0.65f);
     if (body_fwd_pitch > 0.04f) {
-        cur_p.tail_rot[0].x = fminf(cur_p.tail_rot[0].x, 0.02f - body_fwd_pitch * 0.56f);
-        cur_p.tail_rot[1].x = fminf(cur_p.tail_rot[1].x, 0.02f - body_fwd_pitch * 0.34f);
-        cur_p.tail_rot[2].x = fminf(cur_p.tail_rot[2].x, 0.04f - body_fwd_pitch * 0.18f);
+        float tg = g_feel.tail_anti_clip_gain;
+        cur_p.tail_rot[0].x = fminf(cur_p.tail_rot[0].x, 0.02f - body_fwd_pitch * tg);
+        cur_p.tail_rot[1].x = fminf(cur_p.tail_rot[1].x, 0.02f - body_fwd_pitch * (tg * 0.607f));
+        cur_p.tail_rot[2].x = fminf(cur_p.tail_rot[2].x, 0.04f - body_fwd_pitch * (tg * 0.321f));
     }
 
     g_state.eval_pose = cur_p;
@@ -6456,10 +6595,10 @@ static void start_pokemon_battle_locked(Vec3 head_p, Vec3 gaze_fwd, bool shiny_r
     g_state.battle_hovered_card     = -1;
     g_state.enemy_is_shiny          = shiny_rematch;
 
-    g_state.pika_max_hp  = 180.0f;
-    g_state.pika_hp      = 180.0f;
-    g_state.pika_hp_vis  = 180.0f;
-    g_state.enemy_max_hp = shiny_rematch ? 310.0f : 260.0f;
+    g_state.pika_max_hp  = g_feel.battle_pika_max_hp;
+    g_state.pika_hp      = g_state.pika_max_hp;
+    g_state.pika_hp_vis  = g_state.pika_max_hp;
+    g_state.enemy_max_hp = shiny_rematch ? g_feel.battle_shiny_charizard_max_hp : g_feel.battle_charizard_max_hp;
     g_state.enemy_hp     = g_state.enemy_max_hp;
     g_state.enemy_hp_vis = g_state.enemy_max_hp;
 
@@ -6494,7 +6633,7 @@ static void start_pokemon_battle_locked(Vec3 head_p, Vec3 gaze_fwd, bool shiny_r
     g_state.battle_ui_fwd    = h_fwd;
     g_state.battle_ui_up     = {0.0f, 1.0f, 0.0f};
     g_state.battle_ui_right  = h_right;
-    g_state.battle_ui_center = v3_add(head_p, v3_scale(h_fwd, 0.54f));
+    g_state.battle_ui_center = v3_add(head_p, v3_scale(h_fwd, g_feel.battle_ui_dist_m));
 
     for (int i = 0; i < MAX_BATTLE_VFX; ++i) g_state.battle_vfx[i].active = false;
 
@@ -6739,7 +6878,7 @@ static void step_pokemon_battle_locked(float dt, bool is_mono_phone, Vec3 head_p
         g_state.battle_ui_right  = v3_norm(v3_cross(g_state.battle_ui_fwd, g_state.battle_ui_up));
         g_state.battle_ui_up     = v3_norm(v3_cross(g_state.battle_ui_right, g_state.battle_ui_fwd));
         g_state.battle_ui_center = v3_lerp(g_state.battle_ui_center,
-                                           v3_add(head_p, v3_scale(g_state.battle_ui_fwd, 0.54f)),
+                                           v3_add(head_p, v3_scale(g_state.battle_ui_fwd, g_feel.battle_ui_dist_m)),
                                            fminf(1.0f, dt * (hand_near_deck ? 1.2f : 11.0f)));
     }
 
@@ -6804,7 +6943,7 @@ static void step_pokemon_battle_locked(float dt, bool is_mono_phone, Vec3 head_p
             }
             if (!g_state.battle_hit_applied && t >= 0.92f) {
                 g_state.battle_hit_applied = true;
-                float dmg = 92.0f + next_rand01_locked() * 16.0f; // 2x Super Effective!
+                float dmg = (92.0f + next_rand01_locked() * 16.0f) * g_feel.battle_pika_damage_scale; // 2x Super Effective!
                 g_state.enemy_hp = fmaxf(0.0f, g_state.enemy_hp - dmg);
                 g_state.enemy_hit_flash = 1.0f;
                 play_enemy_anim_locked(EANIM_HIT_FLINCH);
@@ -6835,7 +6974,7 @@ static void step_pokemon_battle_locked(float dt, bool is_mono_phone, Vec3 head_p
             }
             if (!g_state.battle_hit_applied && t >= 0.88f) {
                 g_state.battle_hit_applied = true;
-                float dmg = 58.0f + next_rand01_locked() * 12.0f;
+                float dmg = (58.0f + next_rand01_locked() * 12.0f) * g_feel.battle_pika_damage_scale;
                 g_state.enemy_hp = fmaxf(0.0f, g_state.enemy_hp - dmg);
                 g_state.enemy_hit_flash = 0.95f;
                 play_enemy_anim_locked(EANIM_HIT_FLINCH);
@@ -6863,7 +7002,7 @@ static void step_pokemon_battle_locked(float dt, bool is_mono_phone, Vec3 head_p
             }
             if (!g_state.battle_hit_applied && t >= 1.05f) {
                 g_state.battle_hit_applied = true;
-                float dmg = 74.0f + next_rand01_locked() * 14.0f;
+                float dmg = (74.0f + next_rand01_locked() * 14.0f) * g_feel.battle_pika_damage_scale;
                 g_state.enemy_hp = fmaxf(0.0f, g_state.enemy_hp - dmg);
                 g_state.enemy_hit_flash = 1.0f;
                 play_enemy_anim_locked(EANIM_HIT_FLINCH);
@@ -6896,7 +7035,7 @@ static void step_pokemon_battle_locked(float dt, bool is_mono_phone, Vec3 head_p
             }
             if (!g_state.battle_hit_applied && t >= 1.50f) {
                 g_state.battle_hit_applied = true;
-                float dmg = 86.0f + next_rand01_locked() * 14.0f; // 2x Super Effective!
+                float dmg = (86.0f + next_rand01_locked() * 14.0f) * g_feel.battle_pika_damage_scale; // 2x Super Effective!
                 g_state.enemy_hp = fmaxf(0.0f, g_state.enemy_hp - dmg);
                 g_state.enemy_hit_flash = 1.0f;
                 play_enemy_anim_locked(EANIM_HIT_FLINCH);
@@ -6926,7 +7065,7 @@ static void step_pokemon_battle_locked(float dt, bool is_mono_phone, Vec3 head_p
             }
             if (!g_state.battle_hit_applied && t >= 1.02f) {
                 g_state.battle_hit_applied = true;
-                float dmg = 116.0f + next_rand01_locked() * 16.0f;
+                float dmg = (116.0f + next_rand01_locked() * 16.0f) * g_feel.battle_pika_damage_scale;
                 g_state.enemy_hp = fmaxf(0.0f, g_state.enemy_hp - dmg);
                 g_state.enemy_hit_flash = 1.2f;
                 play_enemy_anim_locked(EANIM_HIT_FLINCH);
@@ -6974,7 +7113,7 @@ static void step_pokemon_battle_locked(float dt, bool is_mono_phone, Vec3 head_p
             }
             if (!g_state.battle_hit_applied && t >= 1.10f) {
                 g_state.battle_hit_applied = true;
-                float dmg = 34.0f + next_rand01_locked() * 10.0f;
+                float dmg = (34.0f + next_rand01_locked() * 10.0f) * g_feel.battle_enemy_damage_scale;
                 g_state.pika_hp = fmaxf(0.0f, g_state.pika_hp - dmg);
                 play_anim_locked(21); // Pikachu hit flinch!
                 g_state.pending_event_type = 1;
@@ -7014,7 +7153,7 @@ static void step_pokemon_battle_locked(float dt, bool is_mono_phone, Vec3 head_p
                     Vec3 pt = v3_add(dai_center, v3_add(v3_scale(battle_side, sx), {0.0f, sy, 0.0f}));
                     spawn_battle_vfx_locked(1, pt, v3_scale(battle_dir, -0.34f), 0.052f, 0.95f);
                 }
-                float dmg = 45.0f + next_rand01_locked() * 11.0f;
+                float dmg = (45.0f + next_rand01_locked() * 11.0f) * g_feel.battle_enemy_damage_scale;
                 g_state.pika_hp = fmaxf(0.0f, g_state.pika_hp - dmg);
                 play_anim_locked(21);
                 g_state.pending_event_type = 9;
@@ -7037,7 +7176,7 @@ static void step_pokemon_battle_locked(float dt, bool is_mono_phone, Vec3 head_p
             }
             if (!g_state.battle_hit_applied && t >= 0.92f) {
                 g_state.battle_hit_applied = true;
-                float dmg = 38.0f + next_rand01_locked() * 10.0f;
+                float dmg = (38.0f + next_rand01_locked() * 10.0f) * g_feel.battle_enemy_damage_scale;
                 g_state.pika_hp = fmaxf(0.0f, g_state.pika_hp - dmg);
                 play_anim_locked(21);
                 // Emerald X-slash arc across Pikachu!
@@ -7061,7 +7200,7 @@ static void step_pokemon_battle_locked(float dt, bool is_mono_phone, Vec3 head_p
             }
             if (!g_state.battle_hit_applied && t >= 0.95f) {
                 g_state.battle_hit_applied = true;
-                float dmg = 30.0f + next_rand01_locked() * 9.0f;
+                float dmg = (30.0f + next_rand01_locked() * 9.0f) * g_feel.battle_enemy_damage_scale;
                 g_state.pika_hp = fmaxf(0.0f, g_state.pika_hp - dmg);
                 play_anim_locked(21);
                 g_state.pending_event_type = 1;
@@ -7585,7 +7724,7 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
     g_state.anim_time += dt;
     g_state.prev_anim_time += dt;
     if (g_state.anim_blend < 1.0f) {
-        g_state.anim_blend = fminf(1.0f, g_state.anim_blend + dt * 3.8f);
+        g_state.anim_blend = fminf(1.0f, g_state.anim_blend + dt * g_feel.anim_crossfade_speed);
     }
 
     if (g_state.auto_cycle) {
@@ -7648,7 +7787,7 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
     if (g_state.current_anim != 11 && !sleeping_in_habit && g_state.touch_sfx_cooldown <= 0.0f) {
         g_state.ambient_pika_timer -= dt;
         if (g_state.ambient_pika_timer <= 0.0f) {
-            g_state.ambient_pika_timer = 26.0f + next_rand01_locked() * 14.0f;
+            g_state.ambient_pika_timer = g_feel.ambient_pika_interval_min_sec + next_rand01_locked() * g_feel.ambient_pika_interval_rand_sec;
             if (g_state.pending_event_type == 0) {
                 g_state.pending_event_type = 8; // Soft voice-only (no pocket vibration) "Pika-Pika!"
                 g_state.pending_event_arg  = 100;
@@ -7743,14 +7882,14 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
             g_state.hud_up     = v3_norm(v3_lerp(g_state.hud_up,  head_up,  fminf(1.0f, dt * hud_rate)));
             g_state.hud_right  = v3_norm(v3_cross(g_state.hud_fwd, g_state.hud_up));
             g_state.hud_up     = v3_norm(v3_cross(g_state.hud_right, g_state.hud_fwd));
-            Vec3 desired_hud   = v3_add(head_p, v3_scale(g_state.hud_fwd, 0.52f));
+            Vec3 desired_hud   = v3_add(head_p, v3_scale(g_state.hud_fwd, g_feel.ui_top_hud_dist_m));
             g_state.hud_center = v3_lerp(g_state.hud_center, desired_hud, fminf(1.0f, dt * (aiming_tri ? 2.0f : 16.0f)));
         } else if (v3_dot(g_state.hud_fwd, gaze_fwd) < 0.84f) {
             g_state.hud_fwd    = v3_norm(v3_lerp(g_state.hud_fwd, gaze_fwd, fminf(1.0f, dt * 5.0f)));
             g_state.hud_up     = v3_norm(v3_lerp(g_state.hud_up,  head_up,  fminf(1.0f, dt * 5.0f)));
             g_state.hud_right  = v3_norm(v3_cross(g_state.hud_fwd, g_state.hud_up));
             g_state.hud_up     = v3_norm(v3_cross(g_state.hud_right, g_state.hud_fwd));
-            g_state.hud_center = v3_lerp(g_state.hud_center, v3_add(head_p, v3_scale(g_state.hud_fwd, 0.52f)), fminf(1.0f, dt * 6.0f));
+            g_state.hud_center = v3_lerp(g_state.hud_center, v3_add(head_p, v3_scale(g_state.hud_fwd, g_feel.ui_top_hud_dist_m)), fminf(1.0f, dt * 6.0f));
         }
     }
 
@@ -8027,7 +8166,7 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                 if (g_state.jump_to_hand && g_state.perch_hand_idx >= 0) {
                     g_state.pet_loco_state     = PET_ON_HAND;
                     g_state.loco_timer         = 0.0f;
-                    g_state.char_scale         = 0.24f;
+                    g_state.char_scale         = g_feel.palm_pikachu_scale;
                     g_state.palm_landing_greet = 2.0f;
                     g_state.palm_local_pos     = {0.0f, 0.0f, 0.0f};
                     g_state.palm_walk_goal     = {0.0f, 0.0f, 0.010f};
@@ -8132,7 +8271,7 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                                 v3_add(v3_scale(palm_right, g_state.palm_local_pos.x),
                                        v3_scale(palm_fwd,   g_state.palm_local_pos.z))));
                 g_state.char_pos = v3_lerp(g_state.char_pos, perch_pt, fminf(1.0f, dt * 28.0f));
-                g_state.char_scale += (0.24f - g_state.char_scale) * fminf(1.0f, dt * 10.0f);
+                g_state.char_scale += (g_feel.palm_pikachu_scale - g_state.char_scale) * fminf(1.0f, dt * 10.0f);
 
                 // Smart Palm Orientation: face food/ball, OR 2nd upward cuddle palm, OR interacting finger, OR crawl direction, OR your eyes!
                 float target_palm_yaw = atan2f(head_p.x - g_state.char_pos.x, head_p.z - g_state.char_pos.z);
@@ -8171,7 +8310,7 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                 } else {
                     g_state.perch_flip_timer = fmaxf(0.0f, g_state.perch_flip_timer - dt * 2.5f);
                 }
-                if (g_state.perch_flip_timer > 0.48f || hd.palm_vel.y < -0.92f) {
+                if (g_state.perch_flip_timer > g_feel.palm_flip_jump_off_sec || hd.palm_vel.y < -0.92f) {
                     g_state.perch_switch_cd = 1.8f;
                     int bp = find_best_landing_platform_locked(g_state.char_pos);
                     trigger_jump_to_platform_locked(bp, {}, false);
@@ -8211,7 +8350,7 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
             // Abort immediately if hand wobbles/shakes, tilts away from palm-up, moves away, or finishes cuddle!
             if (!ohd.pinching && ohd.pose != GEST_FIST &&
                 ohd.palm_normal.y > 0.26f &&
-                oh_spd < 0.19f && ph_spd < 0.25f &&
+                oh_spd < g_feel.side_cuddle_abort_hand_speed && ph_spd < 0.25f &&
                 d_horiz > 0.040f && d_horiz < 0.255f &&
                 dy_side > -0.075f && dy_side < 0.130f &&
                 g_state.side_cuddle_timer < g_state.side_cuddle_max_dur) {
@@ -8229,7 +8368,7 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
             g_state.side_cuddle_hand      = -1;
             g_state.side_palm_steady_hold = 0.0f;
             g_state.side_palm_rolled_once = true;
-            g_state.side_cuddle_cooldown  = 15.0f + next_rand01_locked() * 6.0f; // 15~21s lock prevents rapid re-trigger!
+            g_state.side_cuddle_cooldown  = g_feel.side_cuddle_cooldown_min_sec + next_rand01_locked() * 6.0f;
             g_state.palm_walk_goal        = {0.0f, 0.0f, 0.006f};
         }
     } else if (on_palm_now) {
@@ -8260,11 +8399,11 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
 
         if (steady_side_palm_up && g_state.side_cuddle_cooldown <= 0.0f && !g_state.side_palm_rolled_once) {
             g_state.side_palm_steady_hold += dt;
-            if (g_state.side_palm_steady_hold >= 0.52f) {
+            if (g_state.side_palm_steady_hold >= g_feel.side_cuddle_steady_hold_sec) {
                 g_state.side_palm_steady_hold = 0.0f;
                 g_state.side_palm_rolled_once = true; // Judge ONCE per presentation — never loop-judge!
-                if (next_rand01_locked() < 0.58f) {
-                    // 58% probability: Pikachu scoots over & nuzzles its cheek sweetly into your 2nd upward palm!
+                if (next_rand01_locked() < g_feel.side_cuddle_trigger_prob) {
+                    // Pikachu scoots over & nuzzles its cheek sweetly into your 2nd upward palm!
                     g_state.side_cuddle_active   = true;
                     g_state.side_cuddle_hand     = oh;
                     int next_cv = ((int)(next_rand01_locked() * 3.0f)) % 3;
@@ -8274,7 +8413,7 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                     g_state.side_cuddle_timer    = 0.0f;
                     g_state.side_cuddle_max_dur  = 5.6f + next_rand01_locked() * 2.2f;
                     g_state.side_cuddle_target   = ohd.palm_center;
-                    g_state.side_cuddle_cooldown = 15.0f + next_rand01_locked() * 6.0f;
+                    g_state.side_cuddle_cooldown = g_feel.side_cuddle_cooldown_min_sec + next_rand01_locked() * 6.0f;
                     set_banner_locked(35, 3.0f);
                     if (g_state.touch_sfx_cooldown <= 0.0f) {
                         g_state.touch_sfx_cooldown = 4.5f + next_rand01_locked() * 2.0f;
@@ -8330,7 +8469,7 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
         g_state.habit_time      += dt;
         g_state.prev_habit_time += dt;
         if (g_state.habit_crossfade < 1.0f) {
-            g_state.habit_crossfade = fminf(1.0f, g_state.habit_crossfade + dt * 2.4f);
+            g_state.habit_crossfade = fminf(1.0f, g_state.habit_crossfade + dt * g_feel.habit_crossfade_speed);
         }
 
         // Physical spring ear-boing when Pikachu finishes pulling & brushing its long ear!
@@ -8698,7 +8837,7 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
             }
 
             if (keep_session) {
-                g_state.touch_contact_grace = 0.34f;
+                g_state.touch_contact_grace = g_feel.touch_contact_grace_sec;
             } else {
                 g_state.touch_contact_grace -= dt;
                 if (g_state.touch_contact_grace > 0.0f) {
@@ -8714,7 +8853,7 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                 } else {
                     g_state.touch_lock_kind = TSESS_NONE;
                     g_state.touch_lock_hand = -1;
-                    g_state.touch_rearm_cd  = 0.34f; // Brief natural settle pause before next distinct touch!
+                    g_state.touch_rearm_cd  = g_feel.touch_rearm_cooldown_sec; // Brief natural settle pause before next distinct touch!
                 }
             }
         }
@@ -8756,7 +8895,7 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                 d_palm_to_pika > fmaxf(0.15f, 0.34f * g_state.char_scale)) {
                 g_state.palm_up_invite_hold[h] += dt;
                 g_state.palm_down_scan_hold[h] = 0.0f;
-                if (g_state.palm_up_invite_hold[h] >= 0.44f) {
+                if (g_state.palm_up_invite_hold[h] >= g_feel.palm_summon_hold_sec) {
                     g_state.palm_up_invite_hold[h] = 0.0f;
                     if (!g_state.spatial_pet_mode) {
                         g_state.spatial_pet_mode = true;
@@ -8921,21 +9060,21 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                 if (d_crown < 0.090f * sc_r && fmaxf(touch_pt.y, hd.palm_center.y) > stable_head.y - 0.010f * sc_r) {
                     g_state.touch_lock_kind     = TSESS_PET_HEAD;
                     g_state.touch_lock_hand     = h;
-                    g_state.touch_lock_timer    = 2.5f;
-                    g_state.touch_contact_grace = 0.34f;
+                    g_state.touch_lock_timer    = g_feel.touch_session_lock_sec;
+                    g_state.touch_contact_grace = g_feel.touch_contact_grace_sec;
                     int next_pv = ((int)(next_rand01_locked() * 3.0f)) % 3;
                     if (next_pv == g_state.last_pet_variant) next_pv = (next_pv + 1) % 3;
                     g_state.last_pet_variant    = next_pv;
                     g_state.head_pet_variant    = next_pv;
                     g_state.head_variant_tmr    = 0.0f;
                     petting_this_frame          = true;
-                    g_state.manual_action_hold_timer = fmaxf(g_state.manual_action_hold_timer, 2.5f);
+                    g_state.manual_action_hold_timer = fmaxf(g_state.manual_action_hold_timer, g_feel.touch_session_lock_sec);
                     g_state.pet_hand_offset     = v3_sub(touch_pt, stable_crown);
                     g_state.touch_glow_pos      = touch_pt;
                     g_state.touch_glow_str      = 1.0f;
                     if (g_state.touch_sfx_cooldown <= 0.0f) {
-                        g_state.touch_sfx_cooldown = 4.2f + next_rand01_locked() * 2.0f;
-                        g_state.ambient_pika_timer = 28.0f;
+                        g_state.touch_sfx_cooldown = g_feel.touch_voice_cooldown_min_sec + next_rand01_locked() * 2.0f;
+                        g_state.ambient_pika_timer = g_feel.ambient_pika_interval_min_sec;
                         g_state.pending_event_type = 2;
                         g_state.pending_event_arg  = 101;
                         set_banner_locked(1, 2.2f);
@@ -8950,14 +9089,14 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                          v3_dot(hd.palm_normal, palm_to_head) > 0.20f) {
                     g_state.touch_lock_kind     = TSESS_PALM_CHEEK;
                     g_state.touch_lock_hand     = h;
-                    g_state.touch_lock_timer    = 2.6f;
-                    g_state.touch_contact_grace = 0.34f;
+                    g_state.touch_lock_timer    = g_feel.touch_session_lock_sec;
+                    g_state.touch_contact_grace = g_feel.touch_contact_grace_sec;
                     frame_aff_mode              = AFF_CHEEK_PALM_NUZZLE;
                     frame_aff_target            = hd.palm_center;
                     gaze_ik_target              = hd.palm_center;
                     if (g_state.touch_sfx_cooldown <= 0.0f) {
-                        g_state.touch_sfx_cooldown = 4.5f + next_rand01_locked() * 2.2f;
-                        g_state.ambient_pika_timer = 28.0f;
+                        g_state.touch_sfx_cooldown = g_feel.touch_voice_cooldown_min_sec + 0.3f + next_rand01_locked() * 2.2f;
+                        g_state.ambient_pika_timer = g_feel.ambient_pika_interval_min_sec;
                         g_state.pending_event_type = 2;
                         g_state.pending_event_arg  = 101;
                         set_banner_locked(20, 2.4f);
@@ -8965,18 +9104,18 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                         spawn_particle_locked(1, hp, {(next_rand01_locked()-0.5f)*0.05f, 0.085f, 0.0f}, 0.015f, 1.35f);
                     }
                 }
-                // Priority 3: Deliberate Steady Single-Finger Chest Press >= 0.38s -> Strength Contest!
-                else if (g_state.sumo_intent_hold[h] >= 0.38f) {
+                // Priority 3: Deliberate Steady Single-Finger Chest Press -> Strength Contest!
+                else if (g_state.sumo_intent_hold[h] >= g_feel.sumo_intent_hold_sec) {
                     g_state.sumo_intent_hold[h] = 0.0f;
                     g_state.touch_lock_kind     = TSESS_SUMO_PUSH;
                     g_state.touch_lock_hand     = h;
-                    g_state.touch_lock_timer    = 2.8f;
-                    g_state.touch_contact_grace = 0.34f;
+                    g_state.touch_lock_timer    = g_feel.touch_session_lock_sec + 0.3f;
+                    g_state.touch_contact_grace = g_feel.touch_contact_grace_sec;
                     frame_aff_mode              = AFF_FINGER_SUMO_PUSH;
                     frame_aff_target            = hd.index_tip;
                     gaze_ik_target              = hd.index_tip;
                     if (g_state.touch_sfx_cooldown <= 0.0f) {
-                        g_state.touch_sfx_cooldown = 4.5f + next_rand01_locked() * 2.0f;
+                        g_state.touch_sfx_cooldown = g_feel.touch_voice_cooldown_min_sec + 0.3f + next_rand01_locked() * 2.0f;
                         g_state.ambient_pika_timer = 28.0f;
                         g_state.pending_event_type = 1;
                         g_state.pending_event_arg  = 109;
@@ -9130,16 +9269,16 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                     hd.ray_end = v3_add(hd.ray_origin, v3_scale(hd.ray_dir, tb));
                 }
                 // Direct physical finger poke on play button inside the expanded triangle!
-                if (can_direct_poke && db < 0.036f) {
-                    g_state.button_cooldown = 0.45f;
+                if (can_direct_poke && db < g_feel.ui_direct_poke_radius_m) {
+                    g_state.button_cooldown = g_feel.ui_button_cooldown_sec;
                     hd.ui_poke_armed = false;
                     can_direct_poke  = false;
                     trigger_ui_button_locked(b);
                 }
             }
         }
-        if (can_direct_poke && v3_dist(hd.index_tip, tri_p) < 0.036f) {
-            g_state.button_cooldown = 0.42f;
+        if (can_direct_poke && v3_dist(hd.index_tip, tri_p) < g_feel.ui_direct_poke_radius_m) {
+            g_state.button_cooldown = g_feel.ui_button_cooldown_sec;
             hd.ui_poke_armed = false;
             can_direct_poke  = false;
             trigger_ui_button_locked(100);
@@ -9170,8 +9309,8 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                     hd.ray_end = v3_add(hd.ray_origin, v3_scale(hd.ray_dir, tc));
                 }
                 // Direct bare-finger tap right onto the 3D Battle Move Card!
-                if (can_direct_poke && dc < 0.038f) {
-                    g_state.button_cooldown = 0.48f;
+                if (can_direct_poke && dc < g_feel.ui_direct_poke_radius_m) {
+                    g_state.button_cooldown = g_feel.ui_button_cooldown_sec;
                     hd.ui_poke_armed = false;
                     can_direct_poke  = false;
                     if (cid < 4)      queue_or_cast_battle_move_locked(cid, false);
@@ -9181,8 +9320,8 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
             }
         }
 
-        // Re-arm direct poke only once fingertip pulls cleanly (>5.6cm) outside all 3D UI cards!
-        if (!hd.ui_poke_armed && min_poke_dist > 0.056f) {
+        // Re-arm direct poke only once fingertip pulls cleanly outside all 3D UI cards!
+        if (!hd.ui_poke_armed && min_poke_dist > g_feel.ui_poke_rearm_dist_m) {
             hd.ui_poke_armed = true;
         }
 
@@ -9502,7 +9641,7 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
 
         if (look_align > 0.78f && pika_facing_you > 0.50f && fabsf(user_roll) > 0.24f) {
             g_state.mirror_tilt_hold += dt;
-            if (g_state.mirror_tilt_hold >= 0.42f) {
+            if (g_state.mirror_tilt_hold >= g_feel.head_tilt_mirror_hold_sec) {
                 want_mirror_tilt = true;
                 float tgt_ang = clampf(user_roll * 1.15f, -0.46f, 0.46f);
                 g_state.mirror_tilt_angle += (tgt_ang - g_state.mirror_tilt_angle) * fminf(1.0f, dt * 8.5f);
@@ -9511,12 +9650,12 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                     if (user_roll < 0.0f) g_state.spring_lear.vz -= 2.4f;
                     else                  g_state.spring_rear.vz += 2.4f;
                     if (g_state.mirror_tilt_voice_cd <= 0.0f) {
-                        g_state.mirror_tilt_voice_cd = 18.0f;
+                        g_state.mirror_tilt_voice_cd = g_feel.head_tilt_mirror_cooldown_sec;
                         set_banner_locked(48, 2.6f);
                         if (g_state.pending_event_type == 0 && g_state.touch_sfx_cooldown <= 0.0f) {
                             g_state.pending_event_type = 1;
                             g_state.pending_event_arg  = 13; // Curious "Pi... ka?"
-                            g_state.ambient_pika_timer = 28.0f;
+                            g_state.ambient_pika_timer = g_feel.ambient_pika_interval_min_sec;
                         }
                     }
                 }
@@ -9526,14 +9665,14 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
             g_state.mirror_tilt_announced = false;
         }
 
-        // Quiet Mutual Gaze Warmth: steady close eye contact (~4.5s) -> warm happy squint & tiny heart!
+        // Quiet Mutual Gaze Warmth: steady close eye contact -> warm happy squint & tiny heart!
         if (!want_mirror_tilt && look_align > 0.88f && pika_facing_you > 0.60f && d_pika < 1.05f &&
             fabsf(user_roll) < 0.18f && g_state.mutual_gaze_cd <= 0.0f) {
             g_state.mutual_gaze_hold += dt;
-            if (g_state.mutual_gaze_hold >= 4.5f) {
+            if (g_state.mutual_gaze_hold >= g_feel.mutual_gaze_hold_sec) {
                 g_state.mutual_gaze_hold       = 0.0f;
                 g_state.mutual_gaze_active_tmr = 2.2f;
-                g_state.mutual_gaze_cd         = 26.0f + next_rand01_locked() * 8.0f;
+                g_state.mutual_gaze_cd         = g_feel.mutual_gaze_cooldown_sec + next_rand01_locked() * 8.0f;
                 for (int k = 0; k < 2; ++k) {
                     Vec3 hp = v3_add(g_state.zone_head_crown, {(k == 0 ? -0.02f : 0.02f), 0.03f, 0.0f});
                     spawn_particle_locked(1, hp, {(next_rand01_locked() - 0.5f) * 0.03f, 0.065f, 0.0f}, 0.012f, 1.3f);
@@ -10871,6 +11010,18 @@ Java_com_xreal_pikachuxr_PikaNative_nativeOnSurfaceCreated(
     LOGI("PikachuXR GL Surface initialized: skinned=%u prop=%u tex=%u hand=%u",
          g_prog_skinned, g_prog_prop, g_prog_tex, g_prog_hand);
     g_last_frame_ns = now_monotonic_ns();
+}
+
+JNIEXPORT void JNICALL
+Java_com_xreal_pikachuxr_PikaNative_nativeLoadFeelConfig(
+        JNIEnv* env, jclass /*clazz*/, jstring config_text) {
+    if (!config_text) return;
+    const char* utf = env->GetStringUTFChars(config_text, nullptr);
+    if (!utf) return;
+    pthread_mutex_lock(&g_state.lock);
+    apply_feel_config_text_locked(utf);
+    pthread_mutex_unlock(&g_state.lock);
+    env->ReleaseStringUTFChars(config_text, utf);
 }
 
 JNIEXPORT void JNICALL

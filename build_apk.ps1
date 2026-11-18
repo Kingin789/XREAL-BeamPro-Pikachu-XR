@@ -41,6 +41,11 @@ $buildDir  = Join-Path $stageDir 'out'
 New-Item -ItemType Directory -Force -Path $stageMain, "$buildDir\res_flat", "$buildDir\gen", "$buildDir\classes", "$buildDir\dex" | Out-Null
 
 Copy-Item -Path (Join-Path $mainDir '*') -Destination $stageMain -Recurse -Force
+$feelCfg = Join-Path $projRoot 'pika_feel_config.ini'
+if (Test-Path -LiteralPath $feelCfg) {
+    New-Item -ItemType Directory -Force -Path "$stageMain\assets" | Out-Null
+    Copy-Item -LiteralPath $feelCfg -Destination "$stageMain\assets\pika_feel_config.ini" -Force
+}
 Copy-Item -LiteralPath (Join-Path $projRoot 'android\app\nrsdk_runtime.dex') -Destination (Join-Path $stageDir 'nrsdk_runtime.dex') -Force
 
 Write-Host "=== [1/6] Compiling Native C++17 48-Bone Skinned Pikachu + NRSDK Bare-Hand Engine (libpikachu_mr.so) ===" -ForegroundColor Cyan

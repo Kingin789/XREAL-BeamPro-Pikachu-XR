@@ -30,7 +30,9 @@ import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.lang.ref.WeakReference;
 import java.util.ArrayDeque;
 import java.util.HashMap;
@@ -351,6 +353,7 @@ public final class PikaNative {
     public static native void nativePrepareSession(String serviceParams);
     public static native boolean nativeTryStartSessionSync(Context context, String serviceParams);
     public static native void nativeOnSurfaceCreated(Context context, String serviceParams);
+    public static native void nativeLoadFeelConfig(String configText);
     public static native void nativeUploadModelBytes(int modelSlot, byte[] pkmrBytes);
     public static native void nativeUploadTexture(int category, int index, Bitmap bitmap);
     public static native void nativeRenderStereoFrame(int width, int height);
@@ -530,8 +533,40 @@ public final class PikaNative {
         }
     }
 
+    public static void loadFeelConfigFromAssetsOrOverride(Context ctx) {
+        if (!sLoaded || ctx == null) return;
+        // 1. Load packaged baseline feel config from assets/pika_feel_config.ini
+        try {
+            byte[] assetBytes = readAssetBytes(ctx, "pika_feel_config.ini");
+            if (assetBytes != null && assetBytes.length > 0) {
+                nativeLoadFeelConfig(new String(assetBytes, StandardCharsets.UTF_8));
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Default pika_feel_config.ini notice: " + t.getMessage());
+        }
+        // 2. Optional zero-rebuild hot-override from /sdcard/Android/data/com.xreal.pikachuxr/files/pika_feel_config.ini
+        try {
+            File extDir = ctx.getExternalFilesDir(null);
+            if (extDir != null) {
+                File overrideFile = new File(extDir, "pika_feel_config.ini");
+                if (overrideFile.isFile() && overrideFile.length() > 0 && overrideFile.length() < 262144) {
+                    try (FileInputStream fis = new FileInputStream(overrideFile);
+                         ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+                        byte[] buf = new byte[8192];
+                        int n;
+                        while ((n = fis.read(buf)) > 0) bos.write(buf, 0, n);
+                        nativeLoadFeelConfig(new String(bos.toByteArray(), StandardCharsets.UTF_8));
+                        Log.i(TAG, "Applied external hot-override pika_feel_config.ini: " + overrideFile.getAbsolutePath());
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     public static void uploadModelsAndTextures(Context ctx) {
         if (!sLoaded) return;
+        loadFeelConfigFromAssetsOrOverride(ctx);
 
         // 1. Upload Skinned PKMR Models (PikachuM, PikachuF, Auto-Rigged Non-Humanoid Beast)
         if (ctx != null) {
