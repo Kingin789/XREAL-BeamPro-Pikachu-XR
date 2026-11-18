@@ -1517,6 +1517,10 @@ struct AppState {
     float anim_time       = 0.0f;
     float prev_anim_time  = 0.0f;
     float anim_blend      = 1.0f;
+    bool has_base_pose    = false;
+    bool use_pose_snapshot= false;
+    CharPose base_action_pose;
+    CharPose blend_from_pose;
     bool auto_cycle       = false;
     float auto_cycle_timer= 0.0f;
     int expr_override     = -1; // -1=Auto, 0..4=Manual facial preset
@@ -1579,6 +1583,10 @@ struct AppState {
     float habit_duration     = 6.2f;
     float habit_crossfade    = 1.0f;
     float habit_layer_weight = 0.0f;
+    bool  has_habit_pose     = false;
+    bool  use_habit_snapshot = false;
+    CharPose base_habit_pose;
+    CharPose blend_from_habit_pose;
     float palm_landing_greet = 0.0f;
     float perch_switch_cd    = 0.0f;
     Vec3  palm_local_pos     = {0, 0, 0}; // (right_x, 0, fwd_toward_fingers_z) on user's palm
@@ -1784,6 +1792,10 @@ struct AppState {
     float    enemy_anim_time      = 0.0f;
     float    enemy_prev_time      = 0.0f;
     float    enemy_anim_blend     = 1.0f;
+    bool     has_enemy_pose       = false;
+    bool     use_enemy_snapshot   = false;
+    CharPose enemy_base_pose;
+    CharPose enemy_blend_from_pose;
     float    enemy_blink_tmr      = 2.8f;
     float    enemy_blink_dur      = 0.0f;
     float    enemy_hit_flash      = 0.0f;
@@ -3705,6 +3717,10 @@ static void trigger_berry_feed_locked(Vec3 launch_origin, bool from_hand) {
         (diff.y + 0.5f * 1.8f * flight_t * flight_t) / flight_t,
         diff.z / flight_t
     };
+    if (g_state.has_base_pose) {
+        g_state.blend_from_pose   = g_state.base_action_pose;
+        g_state.use_pose_snapshot = true;
+    }
     if (g_state.current_anim != 10) {
         g_state.prev_anim = g_state.current_anim;
         g_state.prev_anim_time = g_state.anim_time;
@@ -3713,6 +3729,7 @@ static void trigger_berry_feed_locked(Vec3 launch_origin, bool from_hand) {
         g_state.anim_blend = 0.0f;
     } else {
         g_state.anim_time = 0.0f;
+        g_state.anim_blend = 0.0f;
     }
     if (from_hand) {
         set_banner_locked(9, 2.4f);
@@ -3805,6 +3822,10 @@ static void launch_fetch_ball_throw_locked(Vec3 origin, Vec3 raw_vel, Vec3 head_
     g_state.aff_blend       = 0.0f;
 
     // Pikachu immediately bolts after the flying ball in 16 四足欢快小跑!
+    if (g_state.has_base_pose) {
+        g_state.blend_from_pose   = g_state.base_action_pose;
+        g_state.use_pose_snapshot = true;
+    }
     g_state.prev_anim      = g_state.current_anim;
     g_state.prev_anim_time = g_state.anim_time;
     g_state.current_anim   = 15; // 16 四足小跑!
@@ -3819,6 +3840,10 @@ static void launch_fetch_ball_throw_locked(Vec3 origin, Vec3 raw_vel, Vec3 head_
 static void play_anim_locked(int anim_idx) {
     int clamped = anim_idx % NUM_ANIMS;
     if (clamped < 0) clamped += NUM_ANIMS;
+    if (g_state.has_base_pose) {
+        g_state.blend_from_pose   = g_state.base_action_pose;
+        g_state.use_pose_snapshot = true;
+    }
     g_state.prev_anim = g_state.current_anim;
     g_state.prev_anim_time = g_state.anim_time;
     g_state.current_anim = clamped;
@@ -5466,9 +5491,15 @@ static void solve_skeleton_and_zones_locked(float dt, Vec3 gaze_target_world) {
     bool is_spirit = (mslot == 2);
     CharPose cur_p = eval_action_pose(g_state.current_anim, g_state.anim_time, is_spirit);
     if (g_state.anim_blend < 1.0f) {
-        CharPose prv_p = eval_action_pose(g_state.prev_anim, g_state.prev_anim_time, is_spirit);
+        CharPose prv_p = g_state.use_pose_snapshot
+                       ? g_state.blend_from_pose
+                       : eval_action_pose(g_state.prev_anim, g_state.prev_anim_time, is_spirit);
         cur_p = blend_char_pose(prv_p, cur_p, smoothstepf(0.0f, 1.0f, g_state.anim_blend));
+    } else {
+        g_state.use_pose_snapshot = false;
     }
+    g_state.base_action_pose = cur_p;
+    g_state.has_base_pose    = true;
 
     // 0. Room-Scale Spatial Pet Locomotion Overlays (PokéBall Materialize & Ballistic Leaps!)
     if (g_state.spatial_pet_mode) {
@@ -5524,10 +5555,16 @@ static void solve_skeleton_and_zones_locked(float dt, Vec3 gaze_target_world) {
         CharPose hab_cur = eval_idle_habit_pose(g_state.idle_habit, g_state.habit_subvariant,
                                                 g_state.habit_time, on_palm, g_state.palm_walking_now, is_spirit);
         if (g_state.habit_crossfade < 1.0f) {
-            CharPose hab_prv = eval_idle_habit_pose(g_state.prev_idle_habit, g_state.habit_subvariant,
+            CharPose hab_prv = g_state.use_habit_snapshot
+                             ? g_state.blend_from_habit_pose
+                             : eval_idle_habit_pose(g_state.prev_idle_habit, g_state.habit_subvariant,
                                                     g_state.prev_habit_time, on_palm, false, is_spirit);
             hab_cur = blend_char_pose(hab_prv, hab_cur, smoothstepf(0.0f, 1.0f, g_state.habit_crossfade));
+        } else {
+            g_state.use_habit_snapshot = false;
         }
+        g_state.base_habit_pose = hab_cur;
+        g_state.has_habit_pose  = true;
         cur_p = blend_char_pose(cur_p, hab_cur, smoothstepf(0.0f, 1.0f, g_state.habit_layer_weight));
     }
 
@@ -5964,6 +6001,10 @@ static void spawn_battle_vfx_locked(int kind, Vec3 pos, Vec3 vel, float size, fl
 }
 
 static void play_enemy_anim_locked(int eanim) {
+    if (g_state.has_enemy_pose) {
+        g_state.enemy_blend_from_pose = g_state.enemy_base_pose;
+        g_state.use_enemy_snapshot    = true;
+    }
     if (g_state.enemy_anim != eanim) {
         g_state.enemy_prev_anim  = g_state.enemy_anim;
         g_state.enemy_prev_time  = g_state.enemy_anim_time;
@@ -5971,7 +6012,8 @@ static void play_enemy_anim_locked(int eanim) {
         g_state.enemy_anim_time  = 0.0f;
         g_state.enemy_anim_blend = 0.0f;
     } else {
-        g_state.enemy_anim_time = 0.0f;
+        g_state.enemy_anim_time  = 0.0f;
+        g_state.enemy_anim_blend = 0.0f;
     }
 }
 
@@ -6219,9 +6261,15 @@ static void solve_enemy_charizard_locked(float dt) {
 
     CharPose cur_p = eval_enemy_charizard_pose(g_state.enemy_anim, g_state.enemy_anim_time);
     if (g_state.enemy_anim_blend < 1.0f) {
-        CharPose prv_p = eval_enemy_charizard_pose(g_state.enemy_prev_anim, g_state.enemy_prev_time);
+        CharPose prv_p = g_state.use_enemy_snapshot
+                       ? g_state.enemy_blend_from_pose
+                       : eval_enemy_charizard_pose(g_state.enemy_prev_anim, g_state.enemy_prev_time);
         cur_p = blend_char_pose(prv_p, cur_p, smoothstepf(0.0f, 1.0f, g_state.enemy_anim_blend));
+    } else {
+        g_state.use_enemy_snapshot = false;
     }
+    g_state.enemy_base_pose = cur_p;
+    g_state.has_enemy_pose  = true;
     if (cur_p.eye_tile == 0 && g_state.enemy_blink_dur > 0.0f) {
         cur_p.eye_tile = 2; // Row 2 = Closed Blinking Eyes
     }
@@ -6316,6 +6364,9 @@ static void start_pokemon_battle_locked(Vec3 head_p, Vec3 gaze_fwd, bool shiny_r
     g_state.berry_in_hand_idx   = -1;
     g_state.fetch_state         = FETCH_NONE;
     g_state.pokeball_active     = false;
+    g_state.eball_active        = false;
+    g_state.shockwave_prog      = -1.0f;
+    g_state.vel_yaw             = 0.0f;
     g_state.perch_hand_idx      = -1;
     g_state.jump_to_hand        = false;
     g_state.side_cuddle_active  = false;
@@ -6392,6 +6443,9 @@ static void stop_pokemon_battle_locked(Vec3 head_p, Vec3 gaze_fwd) {
     g_state.battle_queued_move      = -1;
     g_state.battle_voice_fire_delay = 0.0f;
     g_state.spatial_ui_expanded     = false;
+    g_state.eball_active            = false;
+    g_state.shockwave_prog          = -1.0f;
+    g_state.vel_yaw                 = 0.0f;
     for (int i = 0; i < MAX_BATTLE_VFX; ++i) g_state.battle_vfx[i].active = false;
 
     if (g_state.spatial_pet_mode) {
@@ -7298,6 +7352,10 @@ static void trigger_ui_button_locked(int btn_id) {
 // Picks the next rich non-repeating Autonomous Idle / Palm-Perch Micro-Habit with calm breathing intervals!
 static void advance_next_idle_habit_locked(bool on_palm, bool hand_very_steady) {
     int prev_h = g_state.idle_habit;
+    if (g_state.has_habit_pose) {
+        g_state.blend_from_habit_pose = g_state.base_habit_pose;
+        g_state.use_habit_snapshot    = true;
+    }
     g_state.prev_idle_habit = prev_h;
     g_state.prev_habit_time = g_state.habit_time;
     g_state.habit_time      = 0.0f;
@@ -9262,7 +9320,7 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
             if (g_state.spatial_pet_mode && g_state.pet_loco_state != PET_ON_HAND) {
                 g_state.surface_base_scale = g_state.char_scale;
             }
-            g_state.char_yaw = g_state.two_hand_start_yaw - (ang - g_state.two_hand_start_ang) * 1.4f;
+            g_state.char_yaw = wrap_angle_pi(g_state.two_hand_start_yaw - wrap_angle_pi(ang - g_state.two_hand_start_ang) * 1.4f);
         }
     } else {
         g_state.grab_two_hands = false;
