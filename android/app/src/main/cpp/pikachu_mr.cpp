@@ -1471,6 +1471,8 @@ struct HandData {
 
     bool in_rest_zone = false;
     float rest_fade = 0.0f;
+    float lost_grace_tmr = 0.0f;
+    bool ui_poke_armed = true;
 
     Vec3 trail_pts[TRAIL_LEN];
     int trail_count = 0;
@@ -3194,6 +3196,7 @@ static void poll_nrsdk_tracking_locked(float dt) {
                 const RawHandPkt& pk = pkts[pi];
                 HandData& hd = g_state.hands[slot];
                 hd.tracked = true;
+                hd.lost_grace_tmr = 0.085f; // ~6 frames @ 72Hz short occlusion coasting
                 hd.hand_type = slot;
                 hd.sdk_gesture = pk.gtype;
                 hd.joint_count = pk.jcount;
@@ -3424,24 +3427,37 @@ static void poll_nrsdk_tracking_locked(float dt) {
 
             for (int s = 0; s < 2; ++s) {
                 if (!seen[s]) {
-                    g_state.hands[s].tracked = false;
-                    g_state.hands[s].prev_tracked = false;
-                    g_state.hands[s].pinching = false;
-                    g_state.hands[s].just_pinched = false;
-                    g_state.hands[s].just_released = false;
-                    g_state.hands[s].mid_pinching = false;
-                    g_state.hands[s].just_mid_pinched = false;
-                    g_state.hands[s].ray_valid = false;
-                    g_state.hands[s].ray_hover_btn = -1;
-                    g_state.hands[s].ray_hover_toggle = false;
-                    g_state.hands[s].ray_hover_char = false;
-                    g_state.hands[s].in_rest_zone = false;
-                    g_state.hands[s].rest_fade = 0.0f;
-                    g_state.hands[s].pose = GEST_NONE;
-                    g_state.hands[s].fist_hold = 0.0f;
-                    g_state.hands[s].open_palm_hold = 0.0f;
-                    g_state.hands[s].fist_rearm_needed = false;
-                    g_state.hands[s].trail_count = 0;
+                    HandData& hd = g_state.hands[s];
+                    if (hd.tracked && hd.lost_grace_tmr > 0.0f && v3_len(hd.palm_vel) < 0.85f) {
+                        // Coast smoothly through 1~5 frame fisheye self-occlusion without dropping pinch or palm perch!
+                        hd.lost_grace_tmr -= dt;
+                        hd.just_pinched = false;
+                        hd.just_released = false;
+                        hd.just_mid_pinched = false;
+                        hd.palm_vel  = v3_scale(hd.palm_vel, 0.75f);
+                        hd.index_vel = v3_scale(hd.index_vel, 0.75f);
+                    } else {
+                        hd.tracked = false;
+                        hd.prev_tracked = false;
+                        hd.lost_grace_tmr = 0.0f;
+                        hd.ui_poke_armed = true;
+                        hd.pinching = false;
+                        hd.just_pinched = false;
+                        hd.just_released = false;
+                        hd.mid_pinching = false;
+                        hd.just_mid_pinched = false;
+                        hd.ray_valid = false;
+                        hd.ray_hover_btn = -1;
+                        hd.ray_hover_toggle = false;
+                        hd.ray_hover_char = false;
+                        hd.in_rest_zone = false;
+                        hd.rest_fade = 0.0f;
+                        hd.pose = GEST_NONE;
+                        hd.fist_hold = 0.0f;
+                        hd.open_palm_hold = 0.0f;
+                        hd.fist_rearm_needed = false;
+                        hd.trail_count = 0;
+                    }
                 }
             }
             g_nr.NRHandTrackingDataDestroy(hdata);
@@ -6425,7 +6441,7 @@ static void start_pokemon_battle_locked(Vec3 head_p, Vec3 gaze_fwd, bool shiny_r
     g_state.battle_ui_fwd    = h_fwd;
     g_state.battle_ui_up     = {0.0f, 1.0f, 0.0f};
     g_state.battle_ui_right  = h_right;
-    g_state.battle_ui_center = v3_add(head_p, v3_scale(h_fwd, 0.50f));
+    g_state.battle_ui_center = v3_add(head_p, v3_scale(h_fwd, 0.54f));
 
     for (int i = 0; i < MAX_BATTLE_VFX; ++i) g_state.battle_vfx[i].active = false;
 
@@ -6585,10 +6601,10 @@ static void queue_or_cast_battle_move_locked(int move_id, bool from_voice) {
             g_state.battle_queued_move = -1;
             start_pikachu_battle_move_locked(move_id);
         }
-    } else if (g_state.battle_phase == BPHASE_INTRO ||
+    } else if (from_voice && (g_state.battle_phase == BPHASE_INTRO ||
                g_state.battle_phase == BPHASE_PIKA_ATTACK ||
-               g_state.battle_phase == BPHASE_ENEMY_TURN) {
-        // Spoken or tapped mid-turn -> Lock into `battle_queued_move` for Pikachu's VERY NEXT TURN!
+               g_state.battle_phase == BPHASE_ENEMY_TURN)) {
+        // Spoken mid-turn via Voice -> Lock into `battle_queued_move` for Pikachu's VERY NEXT TURN!
         g_state.battle_queued_move = move_id;
         if (move_id < 4) {
             g_state.battle_flash_card     = move_id;
@@ -6608,21 +6624,22 @@ static Vec3 battle_ui_offset_world(float rx, float uy, float fz) {
                   v3_scale(g_state.battle_ui_fwd, fz))));
 }
 
-// 0..3 = 2x2 Move Deck, 4 = Rematch Pill, 5 = Exit Battle Pill
+// 0..3 = Upper-Arc 2x2 Move Deck (Golden Rule: Strictly in Upper FOV, Zero Hand-Raise Pass-Through & Zero Bottom Clip!),
+// 4 = Rematch Pill, 5 = Exit Battle Pill
 static Vec3 get_battle_card_world_pos(int card_id) {
     if (card_id >= 0 && card_id < 4) {
-        float rx = (card_id % 2 == 0) ? -0.088f : 0.088f;
-        float uy = (card_id < 2)      ? -0.056f : -0.106f;
+        float rx = (card_id % 2 == 0) ? -0.090f : 0.090f;
+        float uy = (card_id < 2)      ?  0.056f : 0.014f;
         return battle_ui_offset_world(rx, uy, 0.0f);
     }
     if (card_id == 4) { // 🔄 再战一场
-        return battle_ui_offset_world(-0.078f, -0.072f, 0.0f);
+        return battle_ui_offset_world(-0.088f, 0.036f, 0.0f);
     }
-    // 5 = 🏳️ 退出对战 (tucked cleanly at upper-right during active battle, or right-center on result screen)
+    // 5 = 🏳️ 退出对战 (tucked cleanly at upper-right corner during battle, or right-upper on result screen)
     if (g_state.battle_phase == BPHASE_VICTORY || g_state.battle_phase == BPHASE_DEFEAT) {
-        return battle_ui_offset_world(0.078f, -0.072f, 0.0f);
+        return battle_ui_offset_world(0.088f, 0.036f, 0.0f);
     }
-    return battle_ui_offset_world(0.155f, 0.078f, 0.0f);
+    return battle_ui_offset_world(0.186f, 0.082f, 0.0f);
 }
 
 static void step_pokemon_battle_locked(float dt, bool is_mono_phone, Vec3 head_p, Vec3 gaze_fwd, Vec3 head_up) {
@@ -6651,7 +6668,7 @@ static void step_pokemon_battle_locked(float dt, bool is_mono_phone, Vec3 head_p
         g_state.battle_ui_right  = v3_norm(v3_cross(g_state.battle_ui_fwd, g_state.battle_ui_up));
         g_state.battle_ui_up     = v3_norm(v3_cross(g_state.battle_ui_right, g_state.battle_ui_fwd));
         g_state.battle_ui_center = v3_lerp(g_state.battle_ui_center,
-                                           v3_add(head_p, v3_scale(g_state.battle_ui_fwd, 0.50f)),
+                                           v3_add(head_p, v3_scale(g_state.battle_ui_fwd, 0.54f)),
                                            fminf(1.0f, dt * (hand_near_deck ? 1.2f : 11.0f)));
     }
 
@@ -8993,6 +9010,11 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
 
         float best_t = 999.0f;
         Vec3 tri_p = get_toggle_tri_world_pos();
+        float min_poke_dist = v3_dist(hd.index_tip, tri_p);
+        bool can_direct_poke = (!hd.pinching && hd.ui_poke_armed &&
+                                hd.pose != GEST_FIST && v3_len(hd.index_vel) < 0.92f &&
+                                g_state.button_cooldown <= 0.0f);
+
         float t_tri = intersect_ray_sphere(hd.ray_origin, hd.ray_dir, tri_p, 0.038f);
         if (t_tri > 0.0f && t_tri < best_t) {
             best_t = t_tri;
@@ -9005,6 +9027,8 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
             for (int slot = 0; slot < 3; ++slot) {
                 int b = kPlayBtns[slot];
                 Vec3 bp = get_play_button_world_pos(slot);
+                float db = v3_dist(hd.index_tip, bp);
+                if (db < min_poke_dist) min_poke_dist = db;
                 float tb = intersect_ray_sphere(hd.ray_origin, hd.ray_dir, bp, 0.042f);
                 if (tb > 0.0f && tb < best_t) {
                     best_t = tb;
@@ -9013,14 +9037,18 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                     hd.ray_end = v3_add(hd.ray_origin, v3_scale(hd.ray_dir, tb));
                 }
                 // Direct physical finger poke on play button inside the expanded triangle!
-                if (!hd.pinching && g_state.button_cooldown <= 0.0f && v3_dist(hd.index_tip, bp) < 0.038f) {
+                if (can_direct_poke && db < 0.036f) {
                     g_state.button_cooldown = 0.45f;
+                    hd.ui_poke_armed = false;
+                    can_direct_poke  = false;
                     trigger_ui_button_locked(b);
                 }
             }
         }
-        if (!hd.pinching && g_state.button_cooldown <= 0.0f && v3_dist(hd.index_tip, tri_p) < 0.038f) {
+        if (can_direct_poke && v3_dist(hd.index_tip, tri_p) < 0.036f) {
             g_state.button_cooldown = 0.42f;
+            hd.ui_poke_armed = false;
+            can_direct_poke  = false;
             trigger_ui_button_locked(100);
             g_state.pending_event_type = 7;
             g_state.pending_event_arg = 1;
@@ -9030,11 +9058,15 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
         int hovered_bcard_local = -1;
         if (g_state.battle_active && !g_state.spatial_ui_expanded) {
             bool on_result = (g_state.battle_phase == BPHASE_VICTORY || g_state.battle_phase == BPHASE_DEFEAT);
+            bool player_turn_ready = (g_state.battle_phase == BPHASE_PLAYER_TURN && g_state.battle_voice_fire_delay <= 0.0f);
             int first_c = on_result ? 4 : 0;
             int last_c  = 5;
             for (int cid = first_c; cid <= last_c; ++cid) {
+                if (cid < 4 && !player_turn_ready) continue; // Only clickable during Player's Turn (Voice queues anytime!)
                 Vec3 cp = get_battle_card_world_pos(cid);
-                float hit_r = (cid < 4) ? 0.046f : 0.038f;
+                float dc = v3_dist(hd.index_tip, cp);
+                if (dc < min_poke_dist) min_poke_dist = dc;
+                float hit_r = (cid < 4) ? 0.044f : 0.038f;
                 float tc = intersect_ray_sphere(hd.ray_origin, hd.ray_dir, cp, hit_r);
                 if (tc > 0.0f && tc < best_t) {
                     best_t = tc;
@@ -9045,13 +9077,20 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                     hd.ray_end = v3_add(hd.ray_origin, v3_scale(hd.ray_dir, tc));
                 }
                 // Direct bare-finger tap right onto the 3D Battle Move Card!
-                if (!hd.pinching && g_state.button_cooldown <= 0.0f && v3_dist(hd.index_tip, cp) < 0.042f) {
+                if (can_direct_poke && dc < 0.038f) {
                     g_state.button_cooldown = 0.48f;
+                    hd.ui_poke_armed = false;
+                    can_direct_poke  = false;
                     if (cid < 4)      queue_or_cast_battle_move_locked(cid, false);
                     else if (cid == 4) trigger_ui_button_locked(212);
                     else               trigger_ui_button_locked(211);
                 }
             }
+        }
+
+        // Re-arm direct poke only once fingertip pulls cleanly (>5.6cm) outside all 3D UI cards!
+        if (!hd.ui_poke_armed && min_poke_dist > 0.056f) {
+            hd.ui_poke_armed = true;
         }
 
         float t_ch = intersect_ray_sphere(hd.ray_origin, hd.ray_dir, char_center, char_hit_rad);
@@ -10267,6 +10306,40 @@ static void render_viewport_scene(int eye_idx, int vp_x, int vp_y, int vp_w, int
     // PASS C: Top-Mounted Spatial UI (Golden Rule: UI Strictly at Top!) + 3D Hands
     // ========================================================================
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    if (g_prog_tex != 0 && g_quad_mesh.vao != 0) {
+        glUseProgram(g_prog_tex);
+        glBindVertexArray(g_quad_mesh.vao);
+        glActiveTexture(GL_TEXTURE0);
+        GLint uTexMVP  = glGetUniformLocation(g_prog_tex, "uMVP");
+        GLint uTexTint = glGetUniformLocation(g_prog_tex, "uTint");
+        glUniform1i(glGetUniformLocation(g_prog_tex, "uTex"), 0);
+
+        // C0. 3D Pokémon Battle Nameplates above Pikachu & Charizard (Rendered in both AR Glasses & Phone Preview!)
+        if (g_state.battle_active) {
+            if (g_battle_textures[6] != 0) {
+                Vec3 np = v3_add(g_state.battle_pika_home, {0.0f, 0.382f * (g_state.char_scale / 0.46f), 0.0f});
+                float mm[16], mmvp[16];
+                mat4_billboard_facing(mm, np, head_center, cur_head_up, 0.22f, 0.038f);
+                mat4_mul(mmvp, vp, mm);
+                glBindTexture(GL_TEXTURE_2D, g_battle_textures[6]);
+                glUniformMatrix4fv(uTexMVP, 1, GL_FALSE, mmvp);
+                glUniform4f(uTexTint, 1.0f, 1.0f, 1.0f, 0.95f);
+                glDrawElements(GL_TRIANGLES, g_quad_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
+            }
+            int e_np_idx = g_state.enemy_is_shiny ? 8 : 7;
+            if (g_state.enemy_eval_pose.summon_scale > 0.10f && g_battle_textures[e_np_idx] != 0) {
+                Vec3 np = v3_add(g_state.battle_enemy_home, {0.0f, 0.985f * (g_state.enemy_scale / 0.48f), 0.0f});
+                float mm[16], mmvp[16];
+                mat4_billboard_facing(mm, np, head_center, cur_head_up, 0.34f, 0.056f);
+                mat4_mul(mmvp, vp, mm);
+                glBindTexture(GL_TEXTURE_2D, g_battle_textures[e_np_idx]);
+                glUniformMatrix4fv(uTexMVP, 1, GL_FALSE, mmvp);
+                glUniform4f(uTexTint, 1.0f, 1.0f, 1.0f, 0.96f);
+                glDrawElements(GL_TRIANGLES, g_quad_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
+            }
+        }
+    }
+
     if (!mono_phone && g_prog_tex != 0 && g_quad_mesh.vao != 0) {
         int hovered_btn = -1;
         bool hovered_toggle = false;
@@ -10310,7 +10383,7 @@ static void render_viewport_scene(int eye_idx, int vp_x, int vp_y, int vp_w, int
                 glUniformMatrix4fv(uTexMVP, 1, GL_FALSE, mmvp);
                 glUniform4f(uTexTint, 1.0f, 1.0f, 1.0f, 0.90f);
                 glDrawElements(GL_TRIANGLES, g_quad_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
-            } else if (!g_state.spatial_pet_mode) {
+            } else if (!g_state.spatial_pet_mode && !g_state.battle_active) {
                 int aidx = g_state.current_anim;
                 if (aidx >= 0 && aidx < NUM_ANIMS && g_info_textures[aidx] != 0) {
                     Vec3 cp_pos = ui_offset_world(0.0f, 0.056f, 0.008f);
@@ -10351,48 +10424,23 @@ static void render_viewport_scene(int eye_idx, int vp_x, int vp_y, int vp_w, int
             }
         }
 
-        // C4. 3D Pokémon Battle Nameplates, Voice Status Pill & Bare-Hand Clickable 4-Move Deck!
-        if (g_state.battle_active) {
-            // Pikachu Nameplate above HP bar
-            if (g_battle_textures[6] != 0) {
-                Vec3 np = v3_add(g_state.battle_pika_home, {0.0f, 0.382f * (g_state.char_scale / 0.46f), 0.0f});
+        // C4. 3D Pokémon Battle Voice Status Pill & Upper-Arc Bare-Hand Clickable 4-Move Deck!
+        if (g_state.battle_active && !g_state.spatial_ui_expanded) {
+            // Voice Status / Queued Next-Turn Indicator Pill (neatly below the Upper 2x2 Move Deck!)
+            int v_tex_idx = (g_state.battle_queued_move >= 0 && g_state.battle_queued_move <= 4)
+                          ? (10 + g_state.battle_queued_move) : 9;
+            if (g_battle_textures[v_tex_idx] != 0 &&
+                (g_state.battle_queued_move >= 0 || g_state.banner_hold_timer <= 0.0f)) {
+                Vec3 vp_pos = battle_ui_offset_world(0.0f, -0.018f, 0.0f);
                 float mm[16], mmvp[16];
-                mat4_billboard_facing(mm, np, head_center, cur_head_up, 0.22f, 0.038f);
+                mat4_billboard_facing(mm, vp_pos, head_center, cur_head_up, 0.185f, 0.019f);
                 mat4_mul(mmvp, vp, mm);
-                glBindTexture(GL_TEXTURE_2D, g_battle_textures[6]);
+                glBindTexture(GL_TEXTURE_2D, g_battle_textures[v_tex_idx]);
                 glUniformMatrix4fv(uTexMVP, 1, GL_FALSE, mmvp);
-                glUniform4f(uTexTint, 1.0f, 1.0f, 1.0f, 0.95f);
+                bool queued = (g_state.battle_queued_move >= 0);
+                glUniform4f(uTexTint, 1.0f, queued ? 0.96f : 1.0f, queued ? 0.68f : 1.0f, queued ? 0.98f : 0.82f);
                 glDrawElements(GL_TRIANGLES, g_quad_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
             }
-            // Enemy Charizard Nameplate above HP bar
-            int e_np_idx = g_state.enemy_is_shiny ? 8 : 7;
-            if (g_state.enemy_eval_pose.summon_scale > 0.10f && g_battle_textures[e_np_idx] != 0) {
-                Vec3 np = v3_add(g_state.battle_enemy_home, {0.0f, 0.985f * (g_state.enemy_scale / 0.48f), 0.0f});
-                float mm[16], mmvp[16];
-                mat4_billboard_facing(mm, np, head_center, cur_head_up, 0.34f, 0.056f);
-                mat4_mul(mmvp, vp, mm);
-                glBindTexture(GL_TEXTURE_2D, g_battle_textures[e_np_idx]);
-                glUniformMatrix4fv(uTexMVP, 1, GL_FALSE, mmvp);
-                glUniform4f(uTexTint, 1.0f, 1.0f, 1.0f, 0.96f);
-                glDrawElements(GL_TRIANGLES, g_quad_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
-            }
-
-            if (!g_state.spatial_ui_expanded) {
-                // Voice Status / Queued Next-Turn Indicator Pill!
-                int v_tex_idx = (g_state.battle_queued_move >= 0 && g_state.battle_queued_move <= 4)
-                              ? (10 + g_state.battle_queued_move) : 9;
-                if (g_battle_textures[v_tex_idx] != 0 &&
-                    (g_state.battle_queued_move >= 0 || g_state.banner_hold_timer <= 0.0f)) {
-                    Vec3 vp_pos = battle_ui_offset_world(0.0f, -0.014f, 0.0f);
-                    float mm[16], mmvp[16];
-                    mat4_billboard_facing(mm, vp_pos, head_center, cur_head_up, 0.185f, 0.020f);
-                    mat4_mul(mmvp, vp, mm);
-                    glBindTexture(GL_TEXTURE_2D, g_battle_textures[v_tex_idx]);
-                    glUniformMatrix4fv(uTexMVP, 1, GL_FALSE, mmvp);
-                    bool queued = (g_state.battle_queued_move >= 0);
-                    glUniform4f(uTexTint, 1.0f, queued ? 0.96f : 1.0f, queued ? 0.68f : 1.0f, queued ? 0.98f : 0.82f);
-                    glDrawElements(GL_TRIANGLES, g_quad_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
-                }
 
                 bool on_result = (g_state.battle_phase == BPHASE_VICTORY || g_state.battle_phase == BPHASE_DEFEAT);
                 if (!on_result) {
@@ -10445,7 +10493,6 @@ static void render_viewport_scene(int eye_idx, int vp_x, int vp_y, int vp_w, int
                     glUniform4f(uTexTint, 1.0f, 1.0f, 1.0f, on_result ? 0.96f : 0.85f);
                     glDrawElements(GL_TRIANGLES, g_quad_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
                 }
-            }
         }
     }
 
