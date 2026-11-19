@@ -485,7 +485,14 @@ public final class PikaNative {
         "🌪️ 喷火龙使出【空气斩】！双翼掀起锋利苍白风刃！",
         "🏆 对战胜利！皮卡丘击败了喷火龙！点击【再战一场】可挑战闪光黑喷火龙！",
         "😵 皮卡丘体力耗尽… 点击【再战一场】或喊「再来一局」立即满血重战！",
-        "🤔 默契歪头模仿 · 你歪头看皮卡丘，它也好奇歪着小脑袋学你~ Pi…ka？"
+        "🤔 默契歪头模仿 · 你歪头看皮卡丘，它也好奇歪着小脑袋学你~ Pi…ka？",
+        "☝️ 已锁定你的指挥指尖！现在手指绕一圈，指挥皮卡丘【360°后空翻】！",
+        "🤸 训犬指令达成！指尖绕圈指挥 → 皮卡丘漂亮完成【360°后空翻】！",
+        "🐾 乖巧握手 / 换手！皮卡丘端正坐好把小肉垫搭进你手心里啦~ Pika-pi！",
+        "🐶 训犬手势【坐下！】 · 皮卡丘收腿端正坐好，竖耳摇尾乖乖等指令！",
+        "🐶 训犬手势【趴下！】 · 皮卡丘顺从四肢贴地趴好（再压手一次可指挥打滚！）",
+        "🔄 训犬连招【打滚！】 · 皮卡丘在地上开心 360° 翻滚一圈起身欢呼！",
+        "🐾 训犬手势【过来！】 · 皮卡丘四足飞奔跑到你面前乖巧坐好啦！"
     };
 
     private static final String[] WRIST_LABELS = new String[]{
@@ -1104,6 +1111,7 @@ public final class PikaNative {
             case 113: return 15;                                 // Expression 3 (八字委屈)
             case 114: return 16;                                 // Expression 4 (紧闭晕眩)
             case 115: return (roll < 58) ? 0 : 14;               // Finger Sumo Victory: Proud "Pika-Pika!" / "Piii-ka-chu~!"
+            case 116: return (roll < 55) ? 2 : 0;                // Dog Trick Obedient Bark / Backflip Cheer: Crisp "Pika!" / "Pika-Pika!"
             default: break;
         }
 

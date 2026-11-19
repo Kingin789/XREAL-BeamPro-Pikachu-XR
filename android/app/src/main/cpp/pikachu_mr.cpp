@@ -1117,7 +1117,7 @@ static void verify_nr_plane_api_abi() {
 // ============================================================================
 static const int NUM_ANIMS       = 24;
 static const int NUM_BUTTONS     = 13;
-static const int NUM_BANNERS     = 49;
+static const int NUM_BANNERS     = 56;
 static const int NUM_WRIST_BTNS  = 4;
 static const int NUM_CHAR_TEX    = 16;
 static const int NUM_BATTLE_TEX  = 15;
@@ -1188,7 +1188,8 @@ enum HandAffinityKind {
     AFF_FINGER_PAW_TAP    = 4, // 单爪肉垫轻拍/追逐挑逗你的手指
     AFF_HIGH_FIVE         = 5, // 立掌击掌 High-Five!
     AFF_CHIN_SCRATCH      = 6, // 托下巴挠痒痒仰头享受
-    AFF_FINGER_SUMO_PUSH  = 7  // 明确单指抵胸慢推比力气！
+    AFF_FINGER_SUMO_PUSH  = 7, // 明确单指抵胸慢推比力气！
+    AFF_DOG_SHAKE_PAW     = 8  // 🐾 训犬握手 / 换手 (乖巧坐好把左/右前爪搭进你掌心!)
 };
 
 // Mutually-exclusive Committed Touch Session Lock (100% eliminates twitching between push/tickle/pet!)
@@ -1200,7 +1201,18 @@ enum TouchSessionKind {
     TSESS_CHIN_TICKLE = 4, // 托下巴挠痒痒
     TSESS_BELLY_LAUGH = 5, // 低位手指轻挠小肚皮大笑
     TSESS_HIGH_FIVE   = 6, // 立掌击掌
-    TSESS_SUMO_PUSH   = 7  // 明确单指抵住前胸发力比力气
+    TSESS_SUMO_PUSH   = 7, // 明确单指抵住前胸发力比力气
+    TSESS_SHAKE_PAW   = 8  // 🐾 低位伸手心 -> 乖巧握手 / 换手!
+};
+
+// Trained-Dog Obedience & Trick State Machine ("与训练好的狗类似的互动手势 + 伸指2s绕圈后空翻")
+enum DogTrickKind {
+    DTRICK_NONE           = 0,
+    DTRICK_ATTENTIVE_LOCK = 1, // ☝️ 竖耳专注紧盯你伸出的指挥手指 (2s蓄力锁定预备!)
+    DTRICK_BACKFLIP       = 2, // 🤸 指尖绕一圈指挥 -> 单次干净利落360°后空翻 + 得意摇尾亮相!
+    DTRICK_SIT_STAY       = 3, // ✊ 握拳稳停口令 -> 端正收腿坐好，竖耳摇尾等指令!
+    DTRICK_LIE_DOWN       = 4, // 🖐⬇️ 掌心下压口令 -> 顺从四肢贴地趴卧摇尾巴!
+    DTRICK_ROLL_OVER      = 5  // 🔄 二段压手口令 -> 开心原地360°翻身打滚!
 };
 
 // 3D Throw-and-Fetch Toy Ball Game State ("丢球让他捡回来!")
@@ -1474,6 +1486,15 @@ struct HandData {
     float lost_grace_tmr = 0.0f;
     bool ui_poke_armed = true;
 
+    // Dog-Trainer Finger Hold (2s) + 3D Circle Backflip Command Tracking
+    bool is_cmd_pointing = false;
+    float point_cmd_hold = 0.0f;
+    bool point_cmd_armed = false;
+    float point_cmd_arm_rem = 0.0f;
+    Vec3 circle_pts[36];
+    float circle_pt_times[36];
+    int circle_pt_count = 0;
+
     Vec3 trail_pts[TRAIL_LEN];
     int trail_count = 0;
 };
@@ -1623,6 +1644,19 @@ struct AppState {
     float mutual_gaze_active_tmr  = 0.0f;
     float mutual_gaze_blend       = 0.0f;
     float mutual_gaze_cd          = 12.0f;
+
+    // Trained-Dog Obedience & Trick State
+    int      dog_trick_kind       = DTRICK_NONE;
+    float    dog_trick_timer      = 0.0f;
+    float    dog_trick_dur        = 0.0f;
+    float    dog_trick_blend      = 0.0f;
+    float    dog_trick_crossfade  = 1.0f;
+    bool     dog_trick_land_fx    = false;
+    bool     dog_come_sit_pending = false;
+    bool     has_dog_pose         = false;
+    bool     use_dog_snapshot     = false;
+    CharPose base_dog_pose;
+    CharPose blend_from_dog_pose;
 
     // Finger Sumo / Strength-Pushing Contest State ("推你的手来比力气")
     float sumo_strain        = 0.0f;
@@ -1876,6 +1910,12 @@ struct PikaFeelConfig {
     float battle_shiny_charizard_max_hp = 310.0f;
     float battle_pika_damage_scale      = 1.00f;
     float battle_enemy_damage_scale     = 1.00f;
+
+    float dog_backflip_hold_sec         = 2.00f;
+    float dog_backflip_circle_rad       = 4.55f;
+    float dog_backflip_min_diam_m       = 0.042f;
+    float dog_fist_sit_hold_sec         = 0.58f;
+    float dog_down_press_vel_mps        = 0.30f;
 };
 
 static PikaFeelConfig g_feel;
@@ -1952,6 +1992,11 @@ static void apply_feel_config_text_locked(const char* text) {
                         else if (strcmp(key, "battle_shiny_charizard_max_hp") == 0) g_feel.battle_shiny_charizard_max_hp = clampf(v, 90.0f, 1200.0f);
                         else if (strcmp(key, "battle_pika_damage_scale") == 0)      g_feel.battle_pika_damage_scale      = clampf(v, 0.30f, 4.00f);
                         else if (strcmp(key, "battle_enemy_damage_scale") == 0)     g_feel.battle_enemy_damage_scale     = clampf(v, 0.25f, 4.00f);
+                        else if (strcmp(key, "dog_backflip_hold_sec") == 0)         g_feel.dog_backflip_hold_sec         = clampf(v, 0.70f, 5.00f);
+                        else if (strcmp(key, "dog_backflip_circle_rad") == 0)       g_feel.dog_backflip_circle_rad       = clampf(v, 2.80f, 6.40f);
+                        else if (strcmp(key, "dog_backflip_min_diam_m") == 0)       g_feel.dog_backflip_min_diam_m       = clampf(v, 0.020f, 0.160f);
+                        else if (strcmp(key, "dog_fist_sit_hold_sec") == 0)         g_feel.dog_fist_sit_hold_sec         = clampf(v, 0.25f, 2.00f);
+                        else if (strcmp(key, "dog_down_press_vel_mps") == 0)        g_feel.dog_down_press_vel_mps        = clampf(v, 0.15f, 0.90f);
                     }
                 }
             }
@@ -3572,6 +3617,9 @@ static void poll_nrsdk_tracking_locked(float dt) {
                         hd.fist_hold = hd.open_palm_hold = hd.victory_hold = hd.thumbs_up_hold = 0.0f;
                     }
 
+                    hd.is_cmd_pointing = (cos_idx > 0.44f && d_idx > 1.32f &&
+                                          !mid_ext && !rng_ext && !pnk_ext && !hd.pinching);
+
                     seen[slot] = true;
                     g_state.hand_frames++;
                 }
@@ -3593,6 +3641,11 @@ static void poll_nrsdk_tracking_locked(float dt) {
                         hd.prev_tracked = false;
                         hd.lost_grace_tmr = 0.0f;
                         hd.ui_poke_armed = true;
+                        hd.is_cmd_pointing = false;
+                        hd.point_cmd_hold = 0.0f;
+                        hd.point_cmd_armed = false;
+                        hd.point_cmd_arm_rem = 0.0f;
+                        hd.circle_pt_count = 0;
                         hd.pinching = false;
                         hd.just_pinched = false;
                         hd.just_released = false;
@@ -3988,6 +4041,9 @@ static void launch_fetch_ball_throw_locked(Vec3 origin, Vec3 raw_vel, Vec3 head_
     g_state.touch_lock_kind = TSESS_NONE;
     g_state.aff_mode        = AFF_NONE;
     g_state.aff_blend       = 0.0f;
+    g_state.dog_trick_kind  = DTRICK_NONE;
+    g_state.dog_trick_blend = 0.0f;
+    g_state.dog_come_sit_pending = false;
 
     // Pikachu immediately bolts after the flying ball in 16 四足欢快小跑!
     if (g_state.has_base_pose) {
@@ -5052,8 +5108,292 @@ static void apply_single_aff_pose(CharPose& cur_p, int mode, int av, float t, fl
             break;
         }
 
+        case AFF_DOG_SHAKE_PAW: {
+            // 🐾 训犬握手 / 换手: Obediently sits on hind legs & rests left or right front paw right into your open palm!
+            float pat      = sinf(t * 6.2f) * 0.06f;
+            bool  use_left = (lx >= 0.015f); // Automatically switches paw ("换手!") when you offer hand on left vs right!
+            float aim_rx   = clampf(0.18f - (ly - 0.16f) * 2.7f, -0.88f, 0.52f);
+
+            cur_p.waist_offset.y += -0.044f * w;
+            cur_p.waist_offset.z += clampf(lz - 0.14f, -0.02f, 0.055f) * w;
+            cur_p.spine1_rot.x   += -0.04f * w;
+            cur_p.head_rot.x     += -0.22f * w;
+            cur_p.head_rot.z     += (use_left ? -0.14f : 0.14f) * w;
+
+            // Neat obedient puppy sit on hind haunches!
+            cur_p.lthigh_rot = v3_lerp(cur_p.lthigh_rot, {-0.78f, 0.0f,  0.12f}, w);
+            cur_p.rthigh_rot = v3_lerp(cur_p.rthigh_rot, {-0.78f, 0.0f, -0.12f}, w);
+            cur_p.lshin_rot  = v3_lerp(cur_p.lshin_rot,  { 0.90f, 0.0f,  0.0f},  w);
+            cur_p.rshin_rot  = v3_lerp(cur_p.rshin_rot,  { 0.90f, 0.0f,  0.0f},  w);
+
+            if (use_left) {
+                cur_p.larm_rot  = v3_lerp(cur_p.larm_rot,  {aim_rx + pat, clampf((lx - 0.05f) * 1.9f, -0.52f, 0.45f),  0.12f}, w);
+                cur_p.lfore_rot = v3_lerp(cur_p.lfore_rot, {0.16f, -0.22f, 0.0f}, w);
+                cur_p.rarm_rot  = v3_lerp(cur_p.rarm_rot,  {0.34f,  0.26f, -0.08f}, w);
+            } else {
+                cur_p.rarm_rot  = v3_lerp(cur_p.rarm_rot,  {aim_rx + pat, clampf((lx + 0.05f) * 1.9f, -0.45f, 0.52f), -0.12f}, w);
+                cur_p.rfore_rot = v3_lerp(cur_p.rfore_rot, {0.16f,  0.22f, 0.0f}, w);
+                cur_p.larm_rot  = v3_lerp(cur_p.larm_rot,  {0.34f, -0.26f,  0.08f}, w);
+            }
+            for (int k = 0; k < 3; ++k) {
+                cur_p.lear_rot[k].z -= 0.08f * w;
+                cur_p.rear_rot[k].z += 0.08f * w;
+                cur_p.tail_rot[k].y += sinf(t * 11.5f - k * 0.4f) * 0.28f * w;
+            }
+            cur_p.eye_tile   = EYE_HAPPY;
+            cur_p.mouth_tile = (pat > 0.01f) ? MOUTH_OPEN_SMILE : MOUTH_CAT_SMILE;
+            cur_p.cheek_tile = CHEEK_WARM_BLUSH;
+            cur_p.cheek_glow = fmaxf(cur_p.cheek_glow, 0.38f * w);
+            break;
+        }
+
         default: break;
     }
+}
+
+static CharPose eval_dog_trick_pose(int trick_kind, float t, bool is_spirit_beast) {
+    CharPose p = eval_action_pose(0, t, is_spirit_beast);
+    switch (trick_kind) {
+        case DTRICK_ATTENTIVE_LOCK: {
+            // ☝️ Attentive Border-Collie Focus while watching your raised 2s command finger!
+            float wag = sinf(t * 13.0f);
+            float br  = sinf(t * 5.0f);
+            p.waist_offset = {0.0f, -0.024f + fabsf(br) * 0.005f, 0.014f};
+            p.spine1_rot   = {0.15f, 0.0f, 0.0f};
+            p.head_rot     = {-0.22f, 0.0f, sinf(t * 2.4f) * 0.06f};
+            p.larm_rot     = {0.16f, -0.34f,  0.08f};
+            p.rarm_rot     = {0.16f,  0.34f, -0.08f};
+            p.lthigh_rot   = {-0.28f, 0.0f,  0.06f};
+            p.rthigh_rot   = {-0.28f, 0.0f, -0.06f};
+            p.lshin_rot    = { 0.42f, 0.0f,  0.0f};
+            p.rshin_rot    = { 0.42f, 0.0f,  0.0f};
+            for (int k = 0; k < 3; ++k) {
+                p.lear_rot[k] = {-0.08f, 0.0f, -0.10f};
+                p.rear_rot[k] = {-0.08f, 0.0f,  0.10f};
+                p.tail_rot[k] = {-0.12f, sinf(t * 13.0f - k * 0.4f) * 0.30f, 0.0f};
+            }
+            p.eye_tile   = EYE_NORMAL;
+            p.mouth_tile = (wag > 0.3f) ? MOUTH_OPEN_SMILE : MOUTH_CAT_SMILE;
+            break;
+        }
+        case DTRICK_BACKFLIP: {
+            // 🤸 Commanded Single Clean 360° Backflip + Elastic Landing + Proud Hero Tail-Wag!
+            if (t < 0.36f) {
+                float u = sinf((t / 0.36f) * PI_F * 0.5f);
+                p.waist_offset = {0.0f, -0.056f * u, 0.0f};
+                p.spine1_rot   = {0.34f * u, 0.0f, 0.0f};
+                p.head_rot     = {-0.24f * u, 0.0f, 0.0f};
+                p.larm_rot     = {0.72f * u, -0.22f,  0.15f};
+                p.rarm_rot     = {0.72f * u,  0.22f, -0.15f};
+                p.lthigh_rot   = {-0.68f * u, 0.0f, 0.0f};
+                p.rthigh_rot   = {-0.68f * u, 0.0f, 0.0f};
+                p.lshin_rot    = { 0.94f * u, 0.0f, 0.0f};
+                p.rshin_rot    = { 0.94f * u, 0.0f, 0.0f};
+                p.eye_tile     = EYE_NORMAL;
+                p.mouth_tile   = MOUTH_CAT_SMILE;
+            } else if (t < 1.24f) {
+                float u   = (t - 0.36f) / 0.88f;
+                float air = sinf(u * PI_F);
+                p.waist_offset = {0.0f, 0.23f * air, -0.025f * air};
+                // Smooth 360° backward flip; wraps to 0 at u=1 so post-landing blend never unwinds!
+                p.waist_rot    = {(u < 0.998f) ? (-u * 2.0f * PI_F) : 0.0f, 0.0f, 0.0f};
+                p.larm_rot     = {-0.62f, -0.32f,  0.10f};
+                p.rarm_rot     = {-0.62f,  0.32f, -0.10f};
+                p.lthigh_rot   = {-0.78f * air, 0.0f, 0.0f};
+                p.rthigh_rot   = {-0.78f * air, 0.0f, 0.0f};
+                p.lshin_rot    = { 0.88f * air, 0.0f, 0.0f};
+                p.rshin_rot    = { 0.88f * air, 0.0f, 0.0f};
+                for (int k = 0; k < 3; ++k) {
+                    p.lear_rot[k] = {0.26f * air, 0.0f, 0.0f};
+                    p.rear_rot[k] = {0.26f * air, 0.0f, 0.0f};
+                }
+                p.eye_tile   = EYE_HAPPY;
+                p.mouth_tile = MOUTH_BIG_LAUGH;
+            } else if (t < 1.62f) {
+                float u = (t - 1.24f) / 0.38f;
+                float b = sinf(u * PI_F);
+                p.waist_offset = {0.0f, -0.038f * b, 0.0f};
+                p.waist_rot    = {0.0f, 0.0f, 0.0f};
+                p.lthigh_rot   = {-0.40f * b, 0.0f, 0.0f};
+                p.rthigh_rot   = {-0.40f * b, 0.0f, 0.0f};
+                p.lshin_rot    = { 0.56f * b, 0.0f, 0.0f};
+                p.rshin_rot    = { 0.56f * b, 0.0f, 0.0f};
+                p.larm_rot     = {-0.95f * (1.0f - u * 0.4f),  0.28f,  0.28f};
+                p.rarm_rot     = {-0.95f * (1.0f - u * 0.4f), -0.28f, -0.28f};
+                p.eye_tile     = EYE_HAPPY;
+                p.mouth_tile   = MOUTH_OPEN_SMILE;
+            } else {
+                // Proud "Ta-da!" landing pose wagging tail for your praise!
+                float ch = sinf((t - 1.62f) * 9.0f);
+                p.waist_offset = {0.0f, fabsf(ch) * 0.012f, 0.010f};
+                p.spine1_rot   = {-0.12f, 0.0f, 0.0f};
+                p.head_rot     = {-0.18f, 0.0f, ch * 0.10f};
+                p.larm_rot     = {-0.78f + ch * 0.10f,  0.22f,  0.26f};
+                p.rarm_rot     = {-0.78f - ch * 0.10f, -0.22f, -0.26f};
+                for (int k = 0; k < 3; ++k) {
+                    p.tail_rot[k] = {-0.08f, sinf(t * 14.0f - k * 0.4f) * 0.34f, 0.0f};
+                }
+                p.eye_tile   = EYE_HAPPY;
+                p.mouth_tile = MOUTH_BIG_LAUGH;
+                p.cheek_tile = CHEEK_WARM_BLUSH;
+            }
+            break;
+        }
+        case DTRICK_SIT_STAY: {
+            // ✊ Obedient K9 Sit & Stay: upright posture, neat front paws together, perked ears & happy tail sweep!
+            float pant = sinf(t * 5.2f);
+            float wag  = sinf(t * 9.5f);
+            p.waist_offset = {0.0f, -0.048f + fabsf(pant) * 0.004f, 0.012f};
+            p.spine1_rot   = {-0.06f, 0.0f, 0.0f};
+            p.head_rot     = {-0.20f, 0.0f, sinf(t * 2.2f) * 0.08f};
+            p.lthigh_rot   = {-0.82f, 0.0f,  0.13f};
+            p.rthigh_rot   = {-0.82f, 0.0f, -0.13f};
+            p.lshin_rot    = { 0.92f, 0.0f,  0.0f};
+            p.rshin_rot    = { 0.92f, 0.0f,  0.0f};
+            p.larm_rot     = { 0.28f, -0.30f,  0.08f};
+            p.rarm_rot     = { 0.28f,  0.30f, -0.08f};
+            for (int k = 0; k < 3; ++k) {
+                p.lear_rot[k] = {-0.06f, 0.0f, -0.08f};
+                p.rear_rot[k] = {-0.06f, 0.0f,  0.08f};
+                p.tail_rot[k] = {0.04f, wag * (0.24f + 0.04f * k), 0.0f};
+            }
+            p.eye_tile   = EYE_NORMAL;
+            p.mouth_tile = (pant > 0.15f) ? MOUTH_OPEN_SMILE : MOUTH_CAT_SMILE;
+            break;
+        }
+        case DTRICK_LIE_DOWN: {
+            // 🖐⬇️ Obedient Puppy Sphinx Lie-Down: tummy flat on floor, front paws stretched ahead, gazing warmly up!
+            float br  = sinf(t * 3.4f);
+            float wag = sinf(t * 7.8f);
+            p.waist_offset = {0.0f, -0.064f + br * 0.003f, 0.016f};
+            p.waist_rot    = {0.68f, 0.0f, 0.0f};
+            p.spine1_rot   = {-0.10f, 0.0f, 0.0f};
+            p.head_rot     = {-0.54f + br * 0.02f, 0.0f, sinf(t * 2.0f) * 0.10f};
+            p.larm_rot     = {-0.72f, -0.16f, 0.0f};
+            p.rarm_rot     = {-0.72f,  0.16f, 0.0f};
+            p.lthigh_rot   = {-0.38f, 0.0f,  0.12f};
+            p.rthigh_rot   = {-0.38f, 0.0f, -0.12f};
+            p.lshin_rot    = { 0.68f, 0.0f,  0.0f};
+            p.rshin_rot    = { 0.68f, 0.0f,  0.0f};
+            for (int k = 0; k < 3; ++k) {
+                p.lear_rot[k] = {0.18f, 0.0f, -0.08f};
+                p.rear_rot[k] = {0.18f, 0.0f,  0.08f};
+                p.tail_rot[k] = {-0.38f + k * 0.10f, wag * 0.24f, 0.0f};
+            }
+            p.eye_tile   = EYE_HAPPY;
+            p.mouth_tile = MOUTH_CAT_SMILE;
+            break;
+        }
+        case DTRICK_ROLL_OVER:
+        default: {
+            // 🔄 Playful 360° Floor Barrel Roll ("打滚!") -> Happy Sit-Up Cheer!
+            if (t < 0.30f) {
+                float u = smoothstepf(0.0f, 1.0f, t / 0.30f);
+                p.waist_offset = {0.0f, -0.064f * u, 0.012f * u};
+                p.waist_rot    = {0.68f * u, 0.0f, 0.0f};
+                p.head_rot     = {-0.45f * u, 0.0f, 0.0f};
+                p.larm_rot     = {-0.55f * u, -0.25f, 0.0f};
+                p.rarm_rot     = {-0.55f * u,  0.25f, 0.0f};
+            } else if (t < 1.62f) {
+                float u   = smoothstepf(0.0f, 1.0f, (t - 0.30f) / 1.32f);
+                float pad = sinf(t * 18.0f) * 0.22f * sinf(u * PI_F);
+                p.waist_offset = {sinf(u * PI_F) * 0.065f, -0.056f + sinf(u * PI_F * 2.0f) * 0.014f, 0.010f};
+                // 360° barrel roll around body Z axis, wrapping cleanly to 0 at u=1!
+                p.waist_rot    = {0.62f * (1.0f - 0.35f * sinf(u * PI_F)), 0.0f, (u < 0.998f) ? (u * 2.0f * PI_F) : 0.0f};
+                p.head_rot     = {-0.32f, 0.0f, 0.18f * sinf(u * PI_F)};
+                p.larm_rot     = {-0.28f + pad, -0.48f,  0.12f};
+                p.rarm_rot     = {-0.28f - pad,  0.48f, -0.12f};
+                p.lthigh_rot   = {-0.52f - pad, 0.0f,  0.10f};
+                p.rthigh_rot   = {-0.52f + pad, 0.0f, -0.10f};
+                p.lshin_rot    = { 0.78f, 0.0f, 0.0f};
+                p.rshin_rot    = { 0.78f, 0.0f, 0.0f};
+                p.eye_tile     = EYE_HAPPY;
+                p.mouth_tile   = MOUTH_BIG_LAUGH;
+            } else {
+                float u = clampf((t - 1.62f) / 0.83f, 0.0f, 1.0f);
+                float stand = smoothstepf(0.0f, 0.45f, u);
+                float hop   = fabsf(sinf(t * 9.0f)) * 0.014f * stand;
+                p.waist_offset = {0.0f, -0.056f * (1.0f - stand) + hop, 0.0f};
+                p.waist_rot    = {0.62f * (1.0f - stand), 0.0f, 0.0f};
+                p.head_rot     = {-0.18f, 0.0f, sinf(t * 8.0f) * 0.12f};
+                p.larm_rot     = {-0.75f * stand,  0.22f,  0.22f * stand};
+                p.rarm_rot     = {-0.75f * stand, -0.22f, -0.22f * stand};
+                for (int k = 0; k < 3; ++k) {
+                    p.tail_rot[k] = {-0.08f, sinf(t * 14.0f - k * 0.4f) * 0.32f, 0.0f};
+                }
+                p.eye_tile   = EYE_HAPPY;
+                p.mouth_tile = MOUTH_BIG_LAUGH;
+                p.cheek_tile = CHEEK_WARM_BLUSH;
+            }
+            break;
+        }
+    }
+    return p;
+}
+
+static void start_dog_trick_locked(int trick_kind, float dur) {
+    if (g_state.has_dog_pose && g_state.dog_trick_blend > 0.05f) {
+        g_state.blend_from_dog_pose = g_state.base_dog_pose;
+        g_state.use_dog_snapshot    = true;
+        g_state.dog_trick_crossfade = 0.0f;
+    } else {
+        g_state.use_dog_snapshot    = false;
+        g_state.dog_trick_crossfade = 1.0f;
+    }
+    g_state.dog_trick_kind    = trick_kind;
+    g_state.dog_trick_timer   = 0.0f;
+    g_state.dog_trick_dur     = dur;
+    g_state.dog_trick_land_fx = false;
+}
+
+// Orientation-invariant 3D Circle Winding Detector (works for vertical, horizontal, or tilted circles, CW or CCW!)
+static float compute_3d_circle_sweep_rad(const HandData& hd, float now_t, float min_diam) {
+    Vec3 valid_pts[36];
+    int n = 0;
+    for (int i = 0; i < hd.circle_pt_count && n < 36; ++i) {
+        if ((now_t - hd.circle_pt_times[i]) <= 1.75f) {
+            valid_pts[n++] = hd.circle_pts[i];
+        }
+    }
+    if (n < 8) return 0.0f;
+
+    Vec3 c = {0.0f, 0.0f, 0.0f};
+    for (int i = 0; i < n; ++i) c = v3_add(c, valid_pts[i]);
+    c = v3_scale(c, 1.0f / (float)n);
+
+    float r_sum = 0.0f, r_max = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        float r = v3_dist(valid_pts[i], c);
+        r_sum += r;
+        if (r > r_max) r_max = r;
+    }
+    float r_mean = r_sum / (float)n;
+    if (r_max * 2.0f < min_diam || r_mean < min_diam * 0.28f) return 0.0f;
+
+    Vec3 omega_sum = {0.0f, 0.0f, 0.0f};
+    Vec3 area_sum  = {0.0f, 0.0f, 0.0f};
+    for (int i = 1; i < n; ++i) {
+        Vec3 r0 = v3_sub(valid_pts[i - 1], c);
+        Vec3 r1 = v3_sub(valid_pts[i],     c);
+        float l0 = v3_len(r0), l1 = v3_len(r1);
+        if (l0 < 0.006f || l1 < 0.006f) continue;
+        Vec3 cr = v3_cross(r0, r1);
+        area_sum = v3_add(area_sum, v3_scale(cr, 0.5f));
+        Vec3 u0 = v3_scale(r0, 1.0f / l0);
+        Vec3 u1 = v3_scale(r1, 1.0f / l1);
+        Vec3 ucr = v3_cross(u0, u1);
+        float sin_a = v3_len(ucr);
+        float cos_a = clampf(v3_dot(u0, u1), -1.0f, 1.0f);
+        float dtheta = atan2f(sin_a, cos_a);
+        if (sin_a > 1e-4f) {
+            omega_sum = v3_add(omega_sum, v3_scale(ucr, dtheta / sin_a));
+        }
+    }
+    float net_rad = v3_len(omega_sum);
+    float net_area = v3_len(area_sum);
+    // Reject back-and-forth linear waving (require genuine enclosed 2D loop area!)
+    if (net_area < 0.26f * r_mean * r_mean * net_rad) return 0.0f;
+    return net_rad;
 }
 static CharPose eval_idle_habit_pose(int habit_id, int sub_var, float t, bool on_palm, bool walking_now, bool is_spirit_beast) {
     CharPose p = eval_action_pose(0, t, is_spirit_beast);
@@ -5736,8 +6076,24 @@ static void solve_skeleton_and_zones_locked(float dt, Vec3 gaze_target_world) {
         cur_p = blend_char_pose(cur_p, hab_cur, smoothstepf(0.0f, 1.0f, g_state.habit_layer_weight));
     }
 
+    // 0C. Trained-Dog Obedience & Commanded Backflip Trick Layer!
+    if (g_state.dog_trick_blend > 0.01f && g_state.dog_trick_kind != DTRICK_NONE) {
+        CharPose dog_cur = eval_dog_trick_pose(g_state.dog_trick_kind, g_state.dog_trick_timer, is_spirit);
+        if (g_state.use_dog_snapshot && g_state.dog_trick_crossfade < 1.0f) {
+            dog_cur = blend_char_pose(g_state.blend_from_dog_pose, dog_cur, smoothstepf(0.0f, 1.0f, g_state.dog_trick_crossfade));
+        } else {
+            g_state.use_dog_snapshot = false;
+        }
+        g_state.base_dog_pose = dog_cur;
+        g_state.has_dog_pose  = true;
+        cur_p = blend_char_pose(cur_p, dog_cur, smoothstepf(0.0f, 1.0f, g_state.dog_trick_blend));
+    }
+
     // 1. Additive 6DoF Eye / Approaching-Hand Gaze IK (looks up naturally from floor/desk/palm!)
-    bool habit_owns_head = (g_state.habit_layer_weight > 0.35f) &&
+    bool dog_blocks_ik = (g_state.dog_trick_blend > 0.35f) &&
+                         (g_state.dog_trick_kind == DTRICK_BACKFLIP || g_state.dog_trick_kind == DTRICK_ROLL_OVER);
+    bool habit_owns_head = !dog_blocks_ik && (g_state.dog_trick_blend < 0.35f) &&
+                           (g_state.habit_layer_weight > 0.35f) &&
                            (g_state.idle_habit == HABIT_DROWSY_YAWN_NAP ||
                             g_state.idle_habit == HABIT_LOOK_AROUND_SCAN ||
                             g_state.idle_habit == HABIT_GUIDE_LOOK_AHEAD ||
@@ -5746,8 +6102,9 @@ static void solve_skeleton_and_zones_locked(float dt, Vec3 gaze_target_world) {
                             g_state.idle_habit == HABIT_QUAD_SCAMPER_SNIFF ||
                             (g_state.idle_habit == HABIT_PALM_STROLL_PEEK && !g_state.palm_walking_now) ||
                             (g_state.idle_habit == HABIT_CURIOUS_SNIFF && (g_state.habit_subvariant & 1) == 0));
-    bool allow_ik = !habit_owns_head &&
-                    (g_state.current_anim == 0 || g_state.current_anim == 1 ||
+    bool allow_ik = !dog_blocks_ik && !habit_owns_head &&
+                    ((g_state.dog_trick_blend > 0.25f) ||
+                     g_state.current_anim == 0 || g_state.current_anim == 1 ||
                      g_state.current_anim == 3 || g_state.current_anim == 13 ||
                      g_state.current_anim == 16 || g_state.current_anim == 22) &&
                     (!g_state.spatial_pet_mode || g_state.pet_loco_state != PET_JUMP_ARC);
@@ -6582,6 +6939,9 @@ static void start_pokemon_battle_locked(Vec3 head_p, Vec3 gaze_fwd, bool shiny_r
     g_state.touch_lock_kind     = TSESS_NONE;
     g_state.aff_mode            = AFF_NONE;
     g_state.aff_blend           = 0.0f;
+    g_state.dog_trick_kind      = DTRICK_NONE;
+    g_state.dog_trick_blend     = 0.0f;
+    g_state.dog_come_sit_pending= false;
     g_state.spatial_ui_expanded = false;
     if (g_state.current_form == 3) g_state.current_form = 0; // Ensure Pikachu fights!
 
@@ -8045,7 +8405,8 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                 }
             }
 
-            if (!walked_to_hand && !busy_with_habit && g_state.manual_action_hold_timer <= 0.0f && !g_state.auto_cycle &&
+            if (!walked_to_hand && !busy_with_habit && g_state.dog_trick_blend < 0.10f &&
+                g_state.manual_action_hold_timer <= 0.0f && !g_state.auto_cycle &&
                 g_state.pet_head_amount < 0.08f && g_state.aff_blend < 0.15f && g_state.loco_timer >= g_state.loco_duration) {
                 // Decide next leisurely life behavior: occasional Cross-Furniture Jump OR gentle Surface Stroll!
                 int jump_cand = -1;
@@ -8114,6 +8475,10 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                     g_state.pet_loco_state = PET_SURFACE_IDLE;
                     g_state.loco_timer = 0.0f;
                     g_state.loco_duration = 10.5f + next_rand01_locked() * 6.5f;
+                    if (g_state.dog_come_sit_pending) {
+                        g_state.dog_come_sit_pending = false;
+                        start_dog_trick_locked(DTRICK_SIT_STAY, 5.8f);
+                    }
                 } else {
                     float target_yaw = atan2f(to_w.x, to_w.z);
                     float dyaw = wrap_angle_pi(target_yaw - g_state.char_yaw);
@@ -8439,12 +8804,42 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
     float sc_blend_rate = g_state.side_cuddle_active ? 4.8f : 6.5f;
     g_state.side_cuddle_blend += ((g_state.side_cuddle_active ? 1.0f : 0.0f) - g_state.side_cuddle_blend) * fminf(1.0f, dt * sc_blend_rate);
 
+    // Step Active Trained-Dog Obedience & Backflip Trick Timer!
+    if (g_state.dog_trick_kind != DTRICK_NONE) {
+        if (g_state.battle_active || g_state.fetch_state >= FETCH_BALL_FLYING ||
+            g_state.berry_active || g_state.pet_head_amount > 0.25f || g_state.aff_blend > 0.25f) {
+            g_state.dog_trick_kind = DTRICK_NONE;
+        } else {
+            g_state.dog_trick_timer += dt;
+            if (g_state.dog_trick_crossfade < 1.0f) {
+                g_state.dog_trick_crossfade = fminf(1.0f, g_state.dog_trick_crossfade + dt * 5.2f);
+            }
+            if (g_state.dog_trick_kind == DTRICK_BACKFLIP && !g_state.dog_trick_land_fx && g_state.dog_trick_timer >= 1.24f) {
+                g_state.dog_trick_land_fx = true;
+                g_state.spring_lear.vx += 3.6f;
+                g_state.spring_rear.vx += 3.6f;
+                g_state.spring_tail.vx += 3.2f;
+                for (int k = 0; k < 6; ++k) {
+                    float a = next_rand01_locked() * 2.0f * PI_F;
+                    spawn_particle_locked(3, v3_add(g_state.zone_head_crown, {0, 0.03f, 0}),
+                                          {cosf(a) * 0.14f, 0.15f, sinf(a) * 0.14f}, 0.015f, 1.0f);
+                }
+            }
+            if (g_state.dog_trick_timer >= g_state.dog_trick_dur) {
+                g_state.dog_trick_kind = DTRICK_NONE;
+            }
+        }
+    }
+    float dog_blend_spd = (g_state.dog_trick_kind != DTRICK_NONE) ? 6.2f : 4.6f;
+    g_state.dog_trick_blend += (((g_state.dog_trick_kind != DTRICK_NONE) ? 1.0f : 0.0f) - g_state.dog_trick_blend) * fminf(1.0f, dt * dog_blend_spd);
+
     // ========================================================================
     // 0B. Step Autonomous Living Idle & Palm-Perch Micro-Behavior Director!
     // ========================================================================
     bool calm_for_habits = !g_state.battle_active &&
                            !g_state.auto_cycle &&
                            g_state.fetch_state == FETCH_NONE &&
+                           g_state.dog_trick_blend < 0.08f &&
                            g_state.manual_action_hold_timer <= 0.0f &&
                            g_state.pet_head_amount < 0.08f &&
                            g_state.aff_blend < 0.10f &&
@@ -8831,6 +9226,17 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                             gaze_ik_target   = lhd.index_tip;
                         }
                         break;
+                    case TSESS_SHAKE_PAW:
+                        if (v3_dist(lhd.palm_center, stable_chest) < 0.255f * sc_r &&
+                            lhd.palm_normal.y > 0.24f && lhd.pose != GEST_FIST) {
+                            keep_session     = true;
+                            frame_aff_mode   = AFF_DOG_SHAKE_PAW;
+                            frame_aff_target = lhd.palm_center;
+                            gaze_ik_target   = head_p;
+                            g_state.touch_glow_pos = lhd.palm_center;
+                            g_state.touch_glow_str = 0.78f;
+                        }
+                        break;
                     default:
                         break;
                 }
@@ -8892,7 +9298,7 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
             float p_spd = v3_len(hd.palm_vel);
             if (!any_hand_perched && g_state.perch_switch_cd <= 0.0f &&
                 hd.palm_normal.y > 0.56f && p_spd < 0.16f &&
-                d_palm_to_pika > fmaxf(0.15f, 0.34f * g_state.char_scale)) {
+                d_palm_to_pika > fmaxf(0.21f, 0.38f * g_state.char_scale)) {
                 g_state.palm_up_invite_hold[h] += dt;
                 g_state.palm_down_scan_hold[h] = 0.0f;
                 if (g_state.palm_up_invite_hold[h] >= g_feel.palm_summon_hold_sec) {
@@ -8946,6 +9352,7 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
         bool near_pikachu_body = (d_palm_to_pika < fmaxf(0.24f, 0.48f * g_state.char_scale)) ||
                                  (v3_dist(hd.index_tip, char_center) < fmaxf(0.22f, 0.44f * g_state.char_scale));
         bool active_manip = is_perch_hand || near_pikachu_body ||
+                            hd.point_cmd_armed || (hd.point_cmd_hold > 0.25f) ||
                             (g_state.berry_active && g_state.berry_in_hand_idx == h) ||
                             (g_state.fetch_state == FETCH_IN_USER_HAND && g_state.fetch_hand_idx == h) ||
                             (hd.pose == GEST_OPEN_PALM && (g_state.palm_up_invite_hold[h] > 0.05f || g_state.palm_down_scan_hold[h] > 0.05f)) ||
@@ -8963,10 +9370,12 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
         else if (hd.in_rest_zone && v_norm > 0.23f) hd.in_rest_zone = false;
 
         hd.rest_fade += ((hd.in_rest_zone ? 1.0f : 0.0f) - hd.rest_fade) * fminf(1.0f, dt * 8.0f);
-        if (hd.in_rest_zone) continue;
-
-        // If this hand IS currently Pikachu's perch, don't self-trigger pokes/rays from the perch hand!
-        if (is_perch_hand) continue;
+        if (hd.in_rest_zone || is_perch_hand) {
+            hd.point_cmd_hold  = 0.0f;
+            hd.point_cmd_armed = false;
+            hd.circle_pt_count = 0;
+            continue;
+        }
 
         // Pikachu follows your approaching fingertip silently with its eyes & head (unless watching food/ball!)
         if (!(g_state.berry_active && g_state.berry_in_hand_idx >= 0) &&
@@ -9161,6 +9570,32 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                         set_banner_locked(21, 2.2f);
                     }
                 }
+                // Priority 5B: Trained-Dog "Give Paw / Switch Paw" (🐾 握手 / 换手 — Open Palm Up low in front of chest!)
+                else if (!any_hand_perched && hd.pose == GEST_OPEN_PALM && hd.palm_normal.y > 0.46f &&
+                         v3_len(hd.palm_vel) < 0.20f &&
+                         v3_dist(hd.palm_center, stable_chest) < 0.225f * sc_r &&
+                         hd.palm_center.y > g_state.char_pos.y - 0.035f &&
+                         hd.palm_center.y < stable_head.y - 0.012f * sc_r) {
+                    g_state.touch_lock_kind     = TSESS_SHAKE_PAW;
+                    g_state.touch_lock_hand     = h;
+                    g_state.touch_lock_timer    = g_feel.touch_session_lock_sec + 0.5f;
+                    g_state.touch_contact_grace = g_feel.touch_contact_grace_sec;
+                    g_state.dog_trick_kind      = DTRICK_NONE;
+                    frame_aff_mode              = AFF_DOG_SHAKE_PAW;
+                    frame_aff_target            = hd.palm_center;
+                    gaze_ik_target              = head_p;
+                    g_state.touch_glow_pos      = hd.palm_center;
+                    g_state.touch_glow_str      = 0.88f;
+                    if (g_state.touch_sfx_cooldown <= 0.0f) {
+                        g_state.touch_sfx_cooldown = g_feel.touch_voice_cooldown_min_sec + next_rand01_locked() * 1.8f;
+                        g_state.ambient_pika_timer = g_feel.ambient_pika_interval_min_sec;
+                        g_state.pending_event_type = 2;
+                        g_state.pending_event_arg  = 101;
+                        set_banner_locked(51, 2.8f);
+                        spawn_particle_locked(1, v3_add(hd.palm_center, {0, 0.025f, 0}),
+                                              {(next_rand01_locked() - 0.5f) * 0.05f, 0.08f, 0.0f}, 0.014f, 1.15f);
+                    }
+                }
                 // Priority 6: Vertical Open-Palm High-Five!
                 else if (hd.pose == GEST_OPEN_PALM && fabsf(hd.palm_normal.y) < 0.46f &&
                          v3_len(hd.palm_vel) < 0.20f && d_pm > 0.098f * sc_r && d_pm < 0.235f * sc_r &&
@@ -9350,15 +9785,206 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
         }
 
         // ====================================================================
-        // C. Symbolic Bare-Hand Poses (Disabled during Turn-Based Battle!)
+        // C. Trained-Dog Obedience Hand Commands & Symbolic Bare-Hand Poses!
         // ====================================================================
         bool touching_near = near_pikachu_body || petting_this_frame ||
                              (frame_aff_mode != AFF_NONE) || (g_state.aff_blend > 0.12f) ||
                              g_state.side_cuddle_active;
-        bool prev_move_busy = (g_state.manual_action_hold_timer > 0.6f);
-        if (!g_state.battle_active && !touching_near && !prev_move_busy &&
-            g_state.gesture_cooldown <= 0.0f && !g_state.grab_one_hand && !g_state.grab_two_hands) {
-            if (hd.thumbs_up_hold > 0.65f) {
+        bool holding_prop_h = (g_state.berry_active && g_state.berry_in_hand_idx == h) ||
+                              (g_state.fetch_state == FETCH_IN_USER_HAND && g_state.fetch_hand_idx == h);
+        bool clear_cmd_space = !g_state.battle_active && !holding_prop_h &&
+                               !petting_this_frame && frame_aff_mode == AFF_NONE &&
+                               g_state.aff_blend < 0.12f && !g_state.side_cuddle_active &&
+                               !g_state.grab_one_hand && !g_state.grab_two_hands &&
+                               g_state.fetch_state < FETCH_BALL_FLYING &&
+                               (v3_dist(hd.index_tip, char_center) > fmaxf(0.15f, 0.34f * g_state.char_scale));
+
+        // C1. Signature Command: Hold Single Finger 2.0s -> Draw a Circle -> Command 360° Backflip!
+        if (clear_cmd_space) {
+            if (!hd.point_cmd_armed) {
+                if (hd.is_cmd_pointing && !hd.ray_hover_toggle && hd.ray_hover_btn < 0) {
+                    if (v3_len(hd.index_vel) < 0.38f) {
+                        hd.point_cmd_hold += dt;
+                    } else {
+                        hd.point_cmd_hold = fmaxf(0.0f, hd.point_cmd_hold - dt * 0.85f);
+                    }
+                    if (hd.point_cmd_hold >= 0.32f) {
+                        gaze_ik_target = hd.index_tip;
+                        if (!any_hand_perched && g_state.dog_trick_kind == DTRICK_NONE) {
+                            if (g_state.spatial_pet_mode && g_state.pet_loco_state == PET_SURFACE_WALK) {
+                                g_state.pet_loco_state = PET_SURFACE_IDLE;
+                                play_anim_locked(0);
+                            }
+                            start_dog_trick_locked(DTRICK_ATTENTIVE_LOCK, 3.8f);
+                        } else if (g_state.dog_trick_kind == DTRICK_ATTENTIVE_LOCK) {
+                            g_state.dog_trick_timer = fminf(g_state.dog_trick_timer, 1.5f);
+                        }
+                    }
+                    if (hd.point_cmd_hold >= g_feel.dog_backflip_hold_sec) {
+                        hd.point_cmd_armed    = true;
+                        hd.point_cmd_arm_rem  = 5.0f;
+                        hd.circle_pt_count    = 1;
+                        hd.circle_pts[0]      = hd.index_tip;
+                        hd.circle_pt_times[0] = g_state.real_time;
+                        set_banner_locked(49, 3.4f);
+                        g_state.pending_event_type = 7;
+                        g_state.pending_event_arg  = 5;
+                    }
+                } else {
+                    hd.point_cmd_hold = fmaxf(0.0f, hd.point_cmd_hold - dt * 2.4f);
+                }
+            } else {
+                // Armed! Follow circling fingertip & integrate 3D circular sweep angle!
+                gaze_ik_target = hd.index_tip;
+                if (g_state.dog_trick_kind == DTRICK_ATTENTIVE_LOCK) {
+                    g_state.dog_trick_timer = fminf(g_state.dog_trick_timer, 1.5f);
+                }
+                hd.point_cmd_arm_rem -= dt;
+                if (hd.point_cmd_arm_rem <= 0.0f || hd.pinching || hd.pose == GEST_FIST ||
+                    (hd.pose == GEST_OPEN_PALM && hd.open_palm_hold > 0.24f)) {
+                    hd.point_cmd_armed   = false;
+                    hd.point_cmd_hold    = 0.0f;
+                    hd.circle_pt_count   = 0;
+                    if (g_state.dog_trick_kind == DTRICK_ATTENTIVE_LOCK) {
+                        g_state.dog_trick_kind = DTRICK_NONE;
+                    }
+                } else {
+                    if (hd.circle_pt_count <= 0 ||
+                        v3_dist(hd.index_tip, hd.circle_pts[hd.circle_pt_count - 1]) >= 0.007f) {
+                        if (hd.circle_pt_count >= 36) {
+                            for (int k = 1; k < 36; ++k) {
+                                hd.circle_pts[k - 1]      = hd.circle_pts[k];
+                                hd.circle_pt_times[k - 1] = hd.circle_pt_times[k];
+                            }
+                            hd.circle_pt_count = 35;
+                        }
+                        hd.circle_pts[hd.circle_pt_count]      = hd.index_tip;
+                        hd.circle_pt_times[hd.circle_pt_count] = g_state.real_time;
+                        hd.circle_pt_count++;
+                    }
+                    if (v3_len(hd.index_vel) > 0.14f && next_rand01_locked() < dt * 28.0f) {
+                        spawn_particle_locked(0, hd.index_tip,
+                                              {(next_rand01_locked() - 0.5f) * 0.04f, 0.04f, (next_rand01_locked() - 0.5f) * 0.04f},
+                                              0.009f, 0.50f);
+                    }
+                    float sweep_rad = compute_3d_circle_sweep_rad(hd, g_state.real_time, g_feel.dog_backflip_min_diam_m);
+                    if (sweep_rad >= g_feel.dog_backflip_circle_rad) {
+                        hd.point_cmd_armed = false;
+                        hd.point_cmd_hold  = 0.0f;
+                        hd.circle_pt_count = 0;
+                        if (g_state.spatial_pet_mode && g_state.pet_loco_state == PET_SURFACE_WALK) {
+                            g_state.pet_loco_state = PET_SURFACE_IDLE;
+                        }
+                        play_anim_locked(0);
+                        start_dog_trick_locked(DTRICK_BACKFLIP, 2.65f);
+                        g_state.gesture_cooldown         = 2.4f;
+                        g_state.manual_action_hold_timer = 2.7f;
+                        set_banner_locked(50, 3.0f);
+                        g_state.pending_event_type = 1;
+                        g_state.pending_event_arg  = 116;
+                        for (int k = 0; k < 8; ++k) {
+                            float a = next_rand01_locked() * 2.0f * PI_F;
+                            spawn_particle_locked(3, hd.index_tip,
+                                                  {cosf(a) * 0.14f, 0.10f + next_rand01_locked() * 0.08f, sinf(a) * 0.14f},
+                                                  0.013f, 0.85f);
+                        }
+                    }
+                }
+            }
+        } else {
+            hd.point_cmd_hold    = 0.0f;
+            hd.point_cmd_armed   = false;
+            hd.circle_pt_count   = 0;
+        }
+
+        // C2. Dog Obedience Hand Signals (Sit / Lie Down / Roll Over / Come Here!) + Classic Symbolic Poses
+        bool prev_move_busy = (g_state.manual_action_hold_timer > 0.6f) &&
+                              (g_state.dog_trick_kind != DTRICK_SIT_STAY &&
+                               g_state.dog_trick_kind != DTRICK_LIE_DOWN &&
+                               g_state.dog_trick_kind != DTRICK_ATTENTIVE_LOCK);
+        if (!g_state.battle_active && !touching_near && !holding_prop_h && !prev_move_busy &&
+            !hd.point_cmd_armed && g_state.gesture_cooldown <= 0.0f &&
+            !g_state.grab_one_hand && !g_state.grab_two_hands) {
+
+            float palm_h_spd = hypotf(hd.palm_vel.x, hd.palm_vel.z);
+            bool is_down_press = (hd.pose == GEST_OPEN_PALM && hd.open_palm_hold > 0.10f &&
+                                  hd.palm_normal.y < -0.54f &&
+                                  hd.palm_vel.y < -g_feel.dog_down_press_vel_mps &&
+                                  fabsf(hd.palm_vel.y) > palm_h_spd * 1.15f &&
+                                  hd.palm_center.y > head_p.y - 0.62f);
+            bool is_beckon_come = (!any_hand_perched && g_state.spatial_pet_mode &&
+                                   (g_state.pet_loco_state == PET_SURFACE_IDLE || g_state.pet_loco_state == PET_SURFACE_WALK) &&
+                                   hd.pose == GEST_OPEN_PALM &&
+                                   v3_dot(hd.palm_normal, gaze_fwd) < -0.28f &&
+                                   v3_dot(hd.palm_vel, gaze_fwd) < -0.44f &&
+                                   hypotf(g_state.char_pos.x - head_p.x, g_state.char_pos.z - head_p.z) > 0.48f);
+
+            if (is_down_press) {
+                // 🖐⬇️ Trainer Palm-Down Press: 1st press = Lie Down (趴下!), 2nd press while sitting/lying = Roll Over (打滚!)
+                g_state.gesture_cooldown = 1.35f;
+                if (g_state.spatial_pet_mode && g_state.pet_loco_state == PET_SURFACE_WALK) {
+                    g_state.pet_loco_state = PET_SURFACE_IDLE;
+                }
+                play_anim_locked(0);
+                if (g_state.dog_trick_kind == DTRICK_LIE_DOWN || g_state.dog_trick_kind == DTRICK_SIT_STAY) {
+                    start_dog_trick_locked(DTRICK_ROLL_OVER, 2.45f);
+                    g_state.manual_action_hold_timer = 2.5f;
+                    set_banner_locked(54, 2.8f);
+                    g_state.pending_event_type = 1;
+                    g_state.pending_event_arg  = 116;
+                } else {
+                    start_dog_trick_locked(DTRICK_LIE_DOWN, 6.5f);
+                    g_state.manual_action_hold_timer = 1.2f;
+                    set_banner_locked(53, 2.8f);
+                    g_state.pending_event_type = 2;
+                    g_state.pending_event_arg  = 101;
+                }
+            } else if (hd.pose == GEST_FIST && hd.fist_hold >= g_feel.dog_fist_sit_hold_sec &&
+                       v3_len(hd.palm_vel) < 0.20f && !hd.fist_rearm_needed) {
+                // ✊ Steady Trainer Fist -> Obedient "Sit & Stay!" (坐好等待!)
+                hd.fist_hold         = 0.0f;
+                hd.fist_rearm_needed = true;
+                g_state.gesture_cooldown = 1.6f;
+                if (g_state.spatial_pet_mode && g_state.pet_loco_state == PET_SURFACE_WALK) {
+                    g_state.pet_loco_state = PET_SURFACE_IDLE;
+                }
+                play_anim_locked(0);
+                start_dog_trick_locked(DTRICK_SIT_STAY, 6.2f);
+                g_state.manual_action_hold_timer = 1.2f;
+                set_banner_locked(52, 2.6f);
+                g_state.pending_event_type = 1;
+                g_state.pending_event_arg  = 116;
+            } else if (is_beckon_come) {
+                // 👋⬅️ Inward Beckon Wave -> "Come Here!" Quadruped Sprint right to your feet + Auto-Sit!
+                g_state.gesture_cooldown     = 2.6f;
+                g_state.dog_trick_kind       = DTRICK_NONE;
+                g_state.dog_come_sit_pending = true;
+                g_state.manual_action_hold_timer = 0.0f;
+                Vec3 h_fwd = {gaze_fwd.x, 0.0f, gaze_fwd.z};
+                float hl = v3_len(h_fwd);
+                h_fwd = (hl > 0.05f) ? v3_scale(h_fwd, 1.0f / hl) : Vec3{0.0f, 0.0f, -1.0f};
+                Vec3 goal = {head_p.x + h_fwd.x * 0.56f, g_state.char_pos.y, head_p.z + h_fwd.z * 0.56f};
+                if (g_state.cur_platform > 0 && g_state.platforms[g_state.cur_platform].active) {
+                    // Clamp safely inside elevated desk/chair bounds so Pikachu never runs into thin air!
+                    const EnvPlatform& pl = g_state.platforms[g_state.cur_platform];
+                    float dx = goal.x - pl.center.x, dz = goal.z - pl.center.z;
+                    float cy = cosf(pl.yaw), sy = sinf(pl.yaw);
+                    float lx = clampf( dx * cy - dz * sy, -pl.half_x * 0.82f, pl.half_x * 0.82f);
+                    float lz = clampf( dx * sy + dz * cy, -pl.half_z * 0.82f, pl.half_z * 0.82f);
+                    goal.x = pl.center.x + lx * cy + lz * sy;
+                    goal.z = pl.center.z - lx * sy + lz * cy;
+                }
+                float run_d = hypotf(goal.x - g_state.char_pos.x, goal.z - g_state.char_pos.z);
+                g_state.walk_target    = goal;
+                g_state.walk_speed     = 0.62f;
+                play_anim_locked(15); // 16 四足欢快小跑!
+                g_state.pet_loco_state = PET_SURFACE_WALK;
+                g_state.loco_timer     = 0.0f;
+                g_state.loco_duration  = clampf(run_d / 0.62f + 0.35f, 0.55f, 3.2f);
+                set_banner_locked(55, 2.8f);
+                g_state.pending_event_type = 1;
+                g_state.pending_event_arg  = 116;
+            } else if (hd.thumbs_up_hold > 0.65f) {
                 // 👍 Thumbs Up -> Re-summon / Re-center Pikachu!
                 hd.thumbs_up_hold = 0.0f;
                 g_state.gesture_cooldown = 3.2f;
@@ -10323,6 +10949,35 @@ static void render_viewport_scene(int eye_idx, int vp_x, int vp_y, int vp_w, int
                         glUniform4f(uColA, 1.00f, 0.88f, 0.30f, 0.45f + 0.50f * prog);
                     } else {
                         glUniform4f(uColA, 0.30f, 0.94f, 0.88f, 0.45f + 0.50f * prog);
+                    }
+                    glDrawElements(GL_TRIANGLES, g_ring_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
+                }
+
+                // 1B-2. Golden Fingertip Lock-On Focus Halo for 2s Finger-Hold -> Circle Backflip Command!
+                float f_prog = hd.point_cmd_armed ? 1.0f
+                             : clampf((hd.point_cmd_hold - 0.24f) / fmaxf(0.25f, g_feel.dog_backflip_hold_sec - 0.24f), 0.0f, 1.0f);
+                if (f_prog > 0.04f) {
+                    Vec3 n_eye = v3_norm(v3_sub(head_center, hd.index_tip));
+                    Vec3 ref_u = (fabsf(n_eye.y) < 0.92f) ? Vec3{0.0f, 1.0f, 0.0f} : Vec3{1.0f, 0.0f, 0.0f};
+                    Vec3 x_ax  = v3_norm(v3_cross(ref_u, n_eye));
+                    Vec3 z_ax  = v3_cross(x_ax, n_eye);
+                    float pulse = hd.point_cmd_armed ? (1.0f + 0.15f * sinf(g_state.real_time * 14.0f)) : 1.0f;
+                    float frad  = (hd.point_cmd_armed ? 0.030f : (0.052f - 0.022f * f_prog)) * pulse;
+                    float m_basis[16], ms[16], mm[16], mmvp[16];
+                    mat4_identity(m_basis);
+                    m_basis[0] = x_ax.x; m_basis[4] = n_eye.x; m_basis[8]  = z_ax.x; m_basis[12] = hd.index_tip.x;
+                    m_basis[1] = x_ax.y; m_basis[5] = n_eye.y; m_basis[9]  = z_ax.y; m_basis[13] = hd.index_tip.y;
+                    m_basis[2] = x_ax.z; m_basis[6] = n_eye.z; m_basis[10] = z_ax.z; m_basis[14] = hd.index_tip.z;
+                    mat4_scale(ms, frad, 1.0f, frad);
+                    mat4_mul(mm, m_basis, ms);
+                    mat4_mul(mmvp, vp, mm);
+                    glUniformMatrix4fv(uPMVP, 1, GL_FALSE, mmvp);
+                    glUniformMatrix4fv(uPModel, 1, GL_FALSE, mm);
+                    glUniform1i(uPMode, 3);
+                    if (hd.point_cmd_armed) {
+                        glUniform4f(uColA, 1.00f, 0.94f, 0.36f, 0.95f);
+                    } else {
+                        glUniform4f(uColA, 1.00f, 0.80f, 0.24f, 0.35f + 0.55f * f_prog);
                     }
                     glDrawElements(GL_TRIANGLES, g_ring_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
                 }

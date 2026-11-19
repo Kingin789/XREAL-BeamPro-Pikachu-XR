@@ -862,9 +862,9 @@ public class PikaMrControlActivity extends Activity implements SensorEventListen
 
         TextView tpHint = new TextView(this);
         tpHint.setGravity(Gravity.CENTER);
-        tpHint.setText("【 视野顶部固定 ▼ 小三角：展开 🍓喂食物 / ⚔️宝可梦对战(VS喷火龙) / 🎾丢球 】\n"
-                + "⚔️ 对战支持：裸手直戳/射线捏合点技能卡 + 🎙️语音喊「皮卡丘，使用十万伏特！」锁定下一回合技能\n"
-                + "🥰 一手托举 + 另一手掌心向上稳放旁边：有概率贴手心撒娇（晃动或移开即停）");
+        tpHint.setText("【 🐶 训犬手势：☝️伸指2秒→绕一圈=指挥后空翻 ｜ 🤲胸前伸手心=握手/换手 】\n"
+                + "【 ✊握拳稳停=坐下 ｜ 🖐⬇️掌心下压=趴下(再压一次=打滚) ｜ 👋⬅️向内招手=唤回坐好 】\n"
+                + "【 顶部固定 ▼ 小三角：展开 🍓喂食物 / ⚔️宝可梦对战(支持语音喊招) / 🎾丢球 】");
         tpHint.setTextColor(Color.parseColor("#F5E6B8"));
         tpHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.0f);
         trackpad.addView(tpHint, new FrameLayout.LayoutParams(
