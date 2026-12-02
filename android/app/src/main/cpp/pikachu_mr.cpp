@@ -63,6 +63,7 @@ struct NRFov4f {
 static const float PI_F = 3.1415926535f;
 
 static inline float clampf(float v, float lo, float hi) {
+    if (!isfinite(v)) return (lo <= 0.0f && hi >= 0.0f) ? 0.0f : 0.5f * (lo + hi);
     return (v < lo) ? lo : ((v > hi) ? hi : v);
 }
 
@@ -79,11 +80,33 @@ static inline float v3_dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z 
 static inline Vec3 v3_cross(Vec3 a, Vec3 b) {
     return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
 }
-static inline float v3_len(Vec3 a) { return sqrtf(v3_dot(a, a)); }
+static inline bool v3_finite(Vec3 a) { return isfinite(a.x) && isfinite(a.y) && isfinite(a.z); }
+static inline float v3_len(Vec3 a) {
+    if (!v3_finite(a)) return 0.0f;
+    return sqrtf(fmaxf(0.0f, v3_dot(a, a)));
+}
 static inline float v3_dist(Vec3 a, Vec3 b) { return v3_len(v3_sub(a, b)); }
 static inline Vec3 v3_norm(Vec3 a) {
+    if (!v3_finite(a)) return v3(0.0f, 0.0f, 0.0f);
     float l = v3_len(a);
-    return (l > 1e-6f) ? v3_scale(a, 1.0f / l) : v3(0.0f, 1.0f, 0.0f);
+    return (l > 1e-6f) ? v3_scale(a, 1.0f / l) : v3(0.0f, 0.0f, 0.0f);
+}
+
+// 100% Pitch-Gimbal-Free Horizontal Forward from 4x4 Head Pose Matrix:
+// Even when pitching 90~105 deg straight down (chin to chest), head_right (col 0) stays horizontal,
+// so Up(0,1,0) x horiz_right NEVER flips 180 deg backward or collapses to zero!
+static inline Vec3 extract_stable_horiz_fwd(const float* head_m, Vec3 fallback_fwd) {
+    Vec3 r_xz = {head_m[0], 0.0f, head_m[2]};
+    float rl = v3_len(r_xz);
+    if (rl > 0.25f) {
+        r_xz = v3_scale(r_xz, 1.0f / rl);
+        return {r_xz.z, 0.0f, -r_xz.x};
+    }
+    Vec3 g_xz = {-head_m[8], 0.0f, -head_m[10]};
+    float gl = v3_len(g_xz);
+    if (gl > 0.20f) return v3_scale(g_xz, 1.0f / gl);
+    Vec3 fb = {fallback_fwd.x, 0.0f, fallback_fwd.z};
+    return (v3_len(fb) > 0.10f) ? v3_norm(fb) : Vec3{0.0f, 0.0f, -1.0f};
 }
 static inline Vec3 v3_lerp(Vec3 a, Vec3 b, float t) {
     return {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t};
@@ -251,6 +274,15 @@ static void quat_to_mat3_col(float* out, Quat q) {
     out[8] = 1.0f - 2.0f * (x*x + y*y);
 }
 
+static void quat_to_mat4(float* m, Quat q) {
+    float r3[9];
+    quat_to_mat3_col(r3, q);
+    mat4_identity(m);
+    m[0] = r3[0]; m[1] = r3[1]; m[2]  = r3[2];
+    m[4] = r3[3]; m[5] = r3[4]; m[6]  = r3[5];
+    m[8] = r3[6]; m[9] = r3[7]; m[10] = r3[8];
+}
+
 // Builds Character-Space Euler rotation R = Ry(ry) * Rx(rx) * Rz(rz) in column-major 3x3
 static void euler_yxz_to_mat3_col(float* out, Vec3 e) {
     float cx = cosf(e.x), sx = sinf(e.x);
@@ -281,6 +313,14 @@ typedef int (*PFN_NRHMDGetComponentFov)(uint64_t, int, NRFov4f*);
 typedef int (*PFN_NRHMDGetComponentPoseFromHead)(uint64_t, int, NRMat4f*);
 typedef int (*PFN_NRHMDStop)(uint64_t);
 typedef int (*PFN_NRHMDDestroy)(uint64_t);
+
+typedef int (*PFN_NRGlassesControlCreate)(uint64_t*);
+typedef int (*PFN_NRGlassesControlStart)(uint64_t);
+typedef int (*PFN_NRGlassesControlStop)(uint64_t);
+typedef int (*PFN_NRGlassesControlDestroy)(uint64_t);
+typedef int (*PFN_NRGlassesControlGetElectrochromicLevel)(uint64_t, int*);
+typedef int (*PFN_NRGlassesControlGetElectrochromicTotalLevel)(uint64_t, int*);
+typedef int (*PFN_NRGlassesControlSetElectrochromicLevel)(uint64_t, int);
 
 typedef int (*PFN_NRPerceptionGroupCreate)(uint64_t*);
 typedef int (*PFN_NRPerceptionGroupGetCount)(uint64_t, int*);
@@ -354,6 +394,9 @@ struct NRSDKApi {
 
     uint64_t api_h = 0;
     uint64_t hmd_h = 0;
+    uint64_t glasses_ctrl_h = 0;
+    int saved_ec_level = -1;
+    bool ec_overridden = false;
     uint64_t perc_group_h = 0;
     uint64_t perc_h = 0;
     uint64_t cfg_h = 0;
@@ -372,6 +415,14 @@ struct NRSDKApi {
     PFN_NRHMDGetComponentPoseFromHead NRHMDGetComponentPoseFromHead = nullptr;
     PFN_NRHMDStop NRHMDStop = nullptr;
     PFN_NRHMDDestroy NRHMDDestroy = nullptr;
+
+    PFN_NRGlassesControlCreate NRGlassesControlCreate = nullptr;
+    PFN_NRGlassesControlStart NRGlassesControlStart = nullptr;
+    PFN_NRGlassesControlStop NRGlassesControlStop = nullptr;
+    PFN_NRGlassesControlDestroy NRGlassesControlDestroy = nullptr;
+    PFN_NRGlassesControlGetElectrochromicLevel NRGlassesControlGetElectrochromicLevel = nullptr;
+    PFN_NRGlassesControlGetElectrochromicTotalLevel NRGlassesControlGetElectrochromicTotalLevel = nullptr;
+    PFN_NRGlassesControlSetElectrochromicLevel NRGlassesControlSetElectrochromicLevel = nullptr;
 
     PFN_NRPerceptionGroupCreate NRPerceptionGroupCreate = nullptr;
     PFN_NRPerceptionGroupGetCount NRPerceptionGroupGetCount = nullptr;
@@ -837,6 +888,7 @@ static int phdr_hook_callback(struct dl_phdr_info* info, size_t /*size*/, void* 
     const char* name = info->dlpi_name;
     // Iron Law 3: NEVER hook our own libpikachu_mr.so, libstarhand_mr.so, or system libc/libdl!
     if (strstr(name, "libpikachu") != nullptr ||
+        strstr(name, "libtokyosky") != nullptr ||
         strstr(name, "libstarhand") != nullptr ||
         strstr(name, "libsolarorb") != nullptr) return 0;
 
@@ -845,6 +897,8 @@ static int phdr_hook_callback(struct dl_phdr_info* info, size_t /*size*/, void* 
                        (strstr(name, "nebula_arm64") != nullptr) ||
                        (strstr(name, "evapro.nebula") != nullptr) ||
                        (strstr(name, "nebula.universal") != nullptr) ||
+                       (strstr(name, "nebula.mainland") != nullptr) ||
+                       (strstr(name, "nreal.glasses") != nullptr) ||
                        (strstr(name, "xreal.companion") != nullptr) ||
                        (strstr(name, "/Nebula/") != nullptr) ||
                        (strstr(name, "libSNPE") != nullptr) ||
@@ -932,6 +986,14 @@ static bool load_nrsdk_loader() {
     RESOLVE_NR(NRHMDGetComponentPoseFromHead);
     RESOLVE_NR(NRHMDStop);
     RESOLVE_NR(NRHMDDestroy);
+
+    RESOLVE_NR(NRGlassesControlCreate);
+    RESOLVE_NR(NRGlassesControlStart);
+    RESOLVE_NR(NRGlassesControlStop);
+    RESOLVE_NR(NRGlassesControlDestroy);
+    RESOLVE_NR(NRGlassesControlGetElectrochromicLevel);
+    RESOLVE_NR(NRGlassesControlGetElectrochromicTotalLevel);
+    RESOLVE_NR(NRGlassesControlSetElectrochromicLevel);
 
     RESOLVE_NR(NRPerceptionGroupCreate);
     RESOLVE_NR(NRPerceptionGroupGetCount);
@@ -1117,67 +1179,147 @@ static void verify_nr_plane_api_abi() {
 // ============================================================================
 static const int NUM_ANIMS       = 24;
 static const int NUM_BUTTONS     = 13;
-static const int NUM_BANNERS     = 56;
+static const int NUM_BANNERS     = 68;
 static const int NUM_WRIST_BTNS  = 4;
-static const int NUM_CHAR_TEX    = 16;
-static const int NUM_BATTLE_TEX  = 15;
-static const int NUM_MODELS      = 4;
+static const int NUM_CHAR_TEX    = 24;
+static const int NUM_BATTLE_TEX  = 64;
+static const int NUM_MODELS      = 8;
 static const int MAX_BONES       = 64;
 static const int MAX_SUBMESHES   = 6;
 static const int MAX_JOINTS      = 32;
 static const int TRAIL_LEN       = 20;
 static const int MAX_PARTICLES   = 36;
-static const int MAX_BATTLE_VFX  = 72;
+static const int MAX_BATTLE_VFX  = 192;
 static const int MAX_LIGHTNING   = 10;
 static const int BOLT_PTS        = 9;
 static const int MAX_PLATFORMS   = 16;
+static const int NUM_PKMA_CLIPS  = 7;
+static const int MAX_LEAF_INST   = 140;
+static const int MAX_METEORS     = 8;
+static const int MAX_DECALS      = 10;
+static const int DYN_BOLT_SEGS   = 32; // 2^5 = 32 segments (33 3D Midpoint-Displacement vertices!)
 
-// Turn-Based Pokémon AR Battle State Machine (Pikachu vs Boss Charizard!)
+// Canonical 18 Pokémon Elemental Types (0..17) + NONE (-1)
+enum PokeTypeId {
+    PTYPE_NONE     = -1,
+    PTYPE_NORMAL   = 0,
+    PTYPE_FIRE     = 1,
+    PTYPE_WATER    = 2,
+    PTYPE_ELECTRIC = 3,
+    PTYPE_GRASS    = 4,
+    PTYPE_ICE      = 5,
+    PTYPE_FIGHTING = 6,
+    PTYPE_POISON   = 7,
+    PTYPE_GROUND   = 8,
+    PTYPE_FLYING   = 9,
+    PTYPE_PSYCHIC  = 10,
+    PTYPE_BUG      = 11,
+    PTYPE_ROCK     = 12,
+    PTYPE_GHOST    = 13,
+    PTYPE_DRAGON   = 14,
+    PTYPE_DARK     = 15,
+    PTYPE_STEEL    = 16,
+    PTYPE_FAIRY    = 17
+};
+
+// Playable 5-Pokémon Battle Roster (Both Player & Opponent can freely switch!)
+enum BattleSpeciesId {
+    BSPEC_PIKACHU   = 0, // ⚡ 皮卡丘 (48-bone native rig + 24 clips)
+    BSPEC_CHARIZARD = 1, // 🔥 喷火龙 (Official 3DS 63-bone rig + 7 GFMotion clips)
+    BSPEC_BLASTOISE = 2, // 🌊 水箭龟 (Official 3DS 44-bone rig + 7 GFMotion clips)
+    BSPEC_VENUSAUR  = 3, // 🍃 妙蛙花 (Official 3DS 58-bone rig + 7 GFMotion clips)
+    BSPEC_MEWTWO    = 4, // 🔮 超梦   (Official 3DS 55-bone rig + 7 GFMotion clips)
+    NUM_BATTLE_SPECIES = 5
+};
+
+// 4 Physical 3D Status Ailments
+enum BattleStatusId {
+    BSTATUS_NONE = 0,
+    BSTATUS_BRN  = 1, // 🔥 灼伤: 3D swirling flames + 1/16 HP burn tick + 0.5x physical atk
+    BSTATUS_FRZ  = 2, // ❄️ 冰冻: 3D translucent polyhedral ice crystal shell + pose freeze
+    BSTATUS_PAR  = 3, // ⚡ 麻痹: 3D jumping surface electric arcs + 0.5x speed + 25% stun
+    BSTATUS_PSN  = 4  // ☠️ 中毒: 3D rising purple toxic miasma bubbles + 1/8 HP poison tick
+};
+
+// Unified Battle Move Table (6 Flagship 3-Stage Ultimates + 7 Classic Moves = 13 Moves)
+enum UnifiedMoveId {
+    UMOVE_THUNDERBOLT  = 0,  // ⚡ 十万伏特 (Electric Flagship 3-Stage)
+    UMOVE_FIRE_BLAST   = 1,  // 🔥 大字爆炎 (Fire Flagship 3-Stage)
+    UMOVE_HYDRO_PUMP   = 2,  // 🌊 高压水炮 (Water Flagship 3-Stage)
+    UMOVE_LEAF_STORM   = 3,  // 🍃 飞叶风暴 (Grass Flagship 3-Stage, 140x GPU Instanced)
+    UMOVE_DRACO_METEOR = 4,  // ☄️ 流星群   (Dragon Flagship 3-Stage, Space Rift + 8 Meteors)
+    UMOVE_PSYCHIC      = 5,  // 🔮 精神强念 (Psychic Flagship 3-Stage, Levitate + 3 Holo Rings)
+    UMOVE_QUICK_ATTACK = 6,  // 💨 电光一闪 (Normal, +1 Speed Priority Z-Dash)
+    UMOVE_IRON_TAIL    = 7,  // 🗡️ 铁尾     (Steel, Somersault Chrome Tail Slam)
+    UMOVE_FLAMETHROWER = 8,  // 🔥 喷射火焰 (Fire, Roaring Flame Stream, BRN chance)
+    UMOVE_DRAGON_CLAW  = 9,  // 🐉 龙之爪   (Dragon, Emerald Dual-Claw Aerial Slash)
+    UMOVE_ICE_BEAM     = 10, // ❄️ 冰冻光束 (Ice, Crystalline Beam, 30% FRZ)
+    UMOVE_SLUDGE_BOMB  = 11, // 🧪 污泥炸弹 (Poison, Toxic Mire Barrage, 35% PSN)
+    UMOVE_VOLT_TACKLE  = 12, // 💥 伏特攻击 (Electric Voice Ultimate)
+    NUM_UNIFIED_MOVES  = 13
+};
+
+// Turn-Based Pokémon AR Battle State Machine (Speed-Ordered Symmetric Engine!)
 enum BattlePhase {
-    BPHASE_NONE        = 0,
-    BPHASE_INTRO       = 1, // 喷火龙震撼振翅降临咆哮 + 皮卡丘战姿迎敌!
-    BPHASE_PLAYER_TURN = 2, // 玩家回合：裸手点击3D技能卡 或 语音自动触发已预约的下一回合技能!
-    BPHASE_PIKA_ATTACK = 3, // 皮卡丘施放招式演出 (十万伏特/电光一闪/铁尾/电球/伏特攻击)
-    BPHASE_ENEMY_TURN  = 4, // 喷火龙回合施放招式演出 (喷射火焰/大字爆炎/龙之爪/空气斩)
-    BPHASE_VICTORY     = 5, // 击败喷火龙胜利欢呼 (可挑战闪光黑喷火龙!)
-    BPHASE_DEFEAT      = 6  // 皮卡丘体力耗尽晕眩 (可一键或语音满血再战!)
+    BPHASE_NONE          = 0,
+    BPHASE_INTRO         = 1, // 双方宝可梦战吼登场!
+    BPHASE_PLAYER_TURN   = 2, // 玩家回合：裸手点击4张技能卡 / 换宠 / 语音喊招!
+    BPHASE_FIRST_ATTACK  = 3, // 先手方施放招式三阶段演出
+    BPHASE_SECOND_ATTACK = 4, // 后手方施放招式三阶段演出
+    BPHASE_TURN_END      = 5, // 回合末异常状态结算 (灼伤/中毒扣血与特效)
+    BPHASE_VICTORY       = 6, // 击败对手胜利欢呼 (含0.3x慢动作KO特写)
+    BPHASE_DEFEAT        = 7  // 我方体力耗尽 (含0.3x慢动作KO特写，支持一键/语音再战)
 };
 
-enum BattleMoveId {
-    BMOVE_THUNDERBOLT  = 0, // ⚡ 十万伏特 (电 · 效果绝佳!)
-    BMOVE_QUICK_ATTACK = 1, // 💨 电光一闪 (普 · Z字疾冲!)
-    BMOVE_IRON_TAIL    = 2, // 🗡️ 铁尾     (钢 · 空翻银尾重劈!)
-    BMOVE_ELECTRO_BALL = 3, // 🌐 电球     (电 · 电浆巨球 · 效果绝佳!)
-    BMOVE_VOLT_TACKLE  = 4  // 💥 伏特攻击 (语音奥义 · 全身雷盾猛撞!)
-};
-
-enum EnemyMoveId {
-    EMOVE_FLAMETHROWER = 0, // 🔥 喷射火焰 (炽热烈焰洪流)
-    EMOVE_FIRE_BLAST   = 1, // 🔥 大字爆炎 (3D立体「大」字烈焰!)
-    EMOVE_DRAGON_CLAW  = 2, // 🐉 龙之爪   (翠绿龙焰俯冲双爪撕裂!)
-    EMOVE_AIR_SLASH    = 3  // 🌪️ 空气斩   (双翼掀起旋转苍白风刃!)
-};
-
-enum EnemyAnimKind {
-    EANIM_INTRO_ROAR   = 0,
-    EANIM_IDLE_BREATHE = 1,
-    EANIM_FLAMETHROWER = 2,
-    EANIM_FIRE_BLAST   = 3,
-    EANIM_DRAGON_CLAW  = 4,
-    EANIM_AIR_SLASH    = 5,
-    EANIM_HIT_FLINCH   = 6,
-    EANIM_FAINT_KO     = 7
+// 3DS Official PKMA Clip Slots (0..6)
+enum PkmaClipSlot {
+    PKMA_IDLE        = 0,
+    PKMA_APPEAR      = 1,
+    PKMA_ATK_PHYS    = 2,
+    PKMA_ATK_SPEC    = 3,
+    PKMA_HIT_FLINCH  = 4,
+    PKMA_FAINT_KO    = 5,
+    PKMA_HAPPY_WIN   = 6
 };
 
 struct BattleVfxOrb {
     bool  active   = false;
-    int   kind     = 0; // 0=FireStream, 1=DaiFireKanji, 2=DragonClawSlash, 3=AirSlashBlade, 4=PikaDashGhost, 5=ImpactBurst
+    int   kind     = 0; // 0=FireEmber, 1=WaterDrop, 2=GoldSpark, 3=LavaChunk, 4=IceShard, 5=SludgeDrop, 6=DashGhost, 7=DragonSlash, 8=LeafFlutter
     Vec3  pos      = {0, 0, 0};
     Vec3  vel      = {0, 0, 0};
-    float size     = 0.04f;
+    Vec3  color    = {1, 1, 1};
+    float size     = 0.03f;
+    float gravity  = 0.0f;
+    float bounce   = 0.0f;
     float spin     = 0.0f;
     float life     = 0.0f;
     float max_life = 1.0f;
+};
+
+struct BattleGroundDecal {
+    bool  active   = false;
+    int   kind     = 0; // 10=DaiScorch, 11=WaterPuddle, 12=ThunderCracks, 13=LeafHalo, 14=MagmaCrater
+    Vec3  pos      = {0, 0, 0};
+    float radius   = 0.35f;
+    float yaw      = 0.0f;
+    float life     = 0.0f;
+    float max_life = 3.0f;
+};
+
+struct DracoMeteorUnit {
+    bool  spawned  = false;
+    bool  impacted = false;
+    Vec3  start_p  = {0, 0, 0};
+    Vec3  target_p = {0, 0, 0};
+    Vec3  cur_p    = {0, 0, 0};
+    float prog     = 0.0f;
+};
+
+struct MidpointArc3D {
+    bool  active = false;
+    float width  = 0.018f;
+    int   count  = DYN_BOLT_SEGS + 1;
+    Vec3  pts[DYN_BOLT_SEGS + 1];
 };
 
 enum HandAffinityKind {
@@ -1348,6 +1490,15 @@ struct SubmeshGL {
     GLsizei index_count = 0;
 };
 
+struct PkmaClip {
+    bool   valid       = false;
+    int    num_samples = 0;
+    float  fps         = 15.0f;
+    bool   loop        = false;
+    // Flat buffer: num_samples * num_bones * 10 floats (tx,ty,tz, qx,qy,qz,qw, sx,sy,sz)
+    float* trs_data    = nullptr;
+};
+
 struct SkinnedModel {
     bool ready = false;
     int num_bones = 0;
@@ -1364,6 +1515,17 @@ struct SkinnedModel {
     int idx_tail_tip = -1;
     int idx_lhand_tip = -1;
     int idx_rhand_tip = -1;
+
+    // Optional Official 3DS PKMA Battle Clips & Calibrated Metric Anchors
+    bool     has_pkma         = false;
+    int      pkma_mouth_bone  = -1;
+    int      pkma_hit_bone    = -1;
+    int      pkma_flame_bone  = -1;
+    Vec3     pkma_mouth_local = {0, 0.5f, 0.3f};
+    Vec3     pkma_hit_local   = {0, 0.5f, 0.0f};
+    float    pkma_height_m    = 1.6f;
+    float    pkma_eye_step_v  = 0.0625f;
+    PkmaClip pkma_clips[NUM_PKMA_CLIPS];
 };
 
 // High-level Character-Space Pose across all semantic chains
@@ -1511,9 +1673,26 @@ struct AppState {
     bool has_6dof_pose = false;
     bool anchored_6dof = false;
     bool needs_reanchor = true;
+    bool has_valid_head_pos = false;
+    Vec3 last_valid_head_pos = {0, 0, 0};
     int z_sign = 1;
     uint32_t head_pose_frames = 0;
     uint32_t hand_frames = 0;
+
+    // Scoped per-app electrochromic preference (default true: 0% tint full transparency in PikachuXR, auto-restored on exit!)
+    bool  prefer_no_electrochromic = true;
+    bool  ec_sync_requested        = false;
+    bool  glass_in_foreground      = true;
+    float ec_guard_timer           = 0.0f;
+    int   ec_guard_stage           = 0;
+
+    // Multi-device / Multi-glasses & Gamepad Decoupled State
+    bool  ext_glasses_connected    = false;
+    int   display_render_mode      = 0;     // 0=3840 Full 3D SBS, 1=1920 Half 3D SBS, 2=1920 Single 2D Spatial
+    bool  mirror_glass_bg_black    = false; // True on mirror-only DP phones (e.g. Flip6) for optical see-through black
+    Vec3  gamepad_walk_input       = {0.0f, 0.0f, 0.0f};
+    float gamepad_yaw_rate         = 0.0f;
+    float gamepad_pitch_rate       = 0.0f;
 
     Quat sensor_quat = {0, 0, 0, 1};
     bool has_sensor_quat = false;
@@ -1713,6 +1892,10 @@ struct AppState {
     uint32_t rng_seed = 0x9E3779B9u;
 
     // Spatial UI & Bare-Hand Manipulation State
+    bool bare_hand_cv_enabled = false; // Default SLEEP like TokyoSkyWarXR: tap Gesture Switch on phone to wake cleanly!
+    bool hand_cv_rearm_requested = false;
+    float hand_cv_retry_timer = 0.0f;
+    int  hand_cv_retry_count  = 0;
     bool spatial_ui_expanded = false;
     float ui_open_blend      = 0.0f;
     int hand_vis_mode        = 0;
@@ -1799,28 +1982,108 @@ struct AppState {
     CharPose eval_pose;
 
     // ========================================================================
-    // Pokémon Turn-Based AR Battle & Voice Command Engine (Pikachu vs Charizard)
+    // Next-Gen Pokémon Turn-Based AR Battle & Voice Command Engine (Symmetric 5-Roster!)
     // ========================================================================
+    struct BattleCombatant {
+        int      species        = BSPEC_PIKACHU;
+        bool     is_shiny       = false;
+        float    hp             = 220.0f;
+        float    max_hp         = 220.0f;
+        float    hp_vis         = 220.0f;
+        int      status         = BSTATUS_NONE; // 0=None, 1=BRN, 2=FRZ, 3=PAR, 4=PSN
+        int      moves[4]       = {UMOVE_THUNDERBOLT, UMOVE_QUICK_ATTACK, UMOVE_IRON_TAIL, UMOVE_PSYCHIC};
+
+        Vec3     home_pos       = {0, -0.72f, -1.5f};
+        Vec3     pos            = {0, -0.72f, -1.5f};
+        Vec3     lunge_off      = {0, 0, 0};
+        Vec3     knockback_off  = {0, 0, 0};
+        Vec3     knockback_vel  = {0, 0, 0};
+        float    knockback_pitch= 0.0f;
+        float    levitate_y     = 0.0f;
+        Vec3     levitate_jit   = {0, 0, 0};
+        float    scale          = 0.46f;
+        float    summon_scale   = 1.0f;
+        float    yaw            = 0.0f;
+
+        // 0.15s Pure-White Fresnel HitFlash & Elemental Charge Rim
+        float    hit_flash_rem  = 0.0f;
+        Vec3     aura_rim_col   = {1, 1, 1};
+        float    aura_rim_str   = 0.0f;
+
+        // Skeletal Animation State (PKMA 0..6 for 3DS Pokémon, or PikaAnim 0..23 for Pikachu)
+        int      anim_id        = 0;
+        int      prev_anim_id   = 0;
+        float    anim_time      = 0.0f;
+        float    prev_anim_time = 0.0f;
+        float    anim_blend     = 1.0f;
+        float    blink_tmr      = 2.6f;
+        float    blink_dur      = 0.0f;
+        int      eye_row        = 0;
+        float    gpu_bone_mats[MAX_BONES * 16];
+
+        // 3 Live Dynamic World-Space Anchors + Tail Flame Tip
+        Vec3     mouth_world    = {0, -0.3f, -1.5f};
+        Vec3     hit_world      = {0, -0.4f, -1.5f};
+        Vec3     ground_world   = {0, -0.72f, -1.5f};
+        Vec3     head_world     = {0, -0.2f, -1.5f};
+        Vec3     tail_tip_world = {0, -0.6f, -2.0f};
+    };
+
     bool  battle_active           = false;
     int   battle_phase            = BPHASE_NONE;
     float battle_timer            = 0.0f;
+    float battle_sim_time         = 0.0f;
     int   battle_turn_num         = 1;
-    int   battle_active_move      = 0;
-    int   battle_enemy_move       = 0;
-    int   battle_queued_move      = -1;   // Next-turn skill queued via Voice ("皮卡丘，使用十万伏特！")
+    int   battle_queued_move      = -1;   // Card slot 0..3 or direct move (100 + UnifiedMoveId)
     float battle_voice_fire_delay = 0.0f;
-    bool  battle_hit_applied      = false;
-    int   battle_hovered_card     = -1;   // 0..3=MoveCards, 4=Rematch, 5=ExitBattle
+    int   battle_hovered_card     = -1;   // 0..3=MoveCards, 4=Rematch, 5=Exit, 6=PlayerRoster, 7=EnemyRoster
     int   battle_flash_card       = -1;
     float battle_card_flash_tmr   = 0.0f;
 
-    float pika_hp                 = 180.0f;
-    float pika_max_hp             = 180.0f;
-    float pika_hp_vis             = 180.0f;
+    // Speed-ordered Two-Action Turn Schedule
+    int   turn_first_actor        = 0;    // 0=Player, 1=Enemy
+    int   turn_second_actor       = 1;
+    int   turn_first_move         = UMOVE_THUNDERBOLT;
+    int   turn_second_move        = UMOVE_FIRE_BLAST;
+    int   cur_attacker_side       = 0;
+    int   cur_defender_side       = 1;
+    int   cur_cast_move           = UMOVE_THUNDERBOLT;
+    bool  battle_stage2_fired     = false;
+    bool  battle_hit_applied      = false;
+    int   turn_end_step           = 0;
+
+    // Hitstop, 2-Frame Impact Flash, Arena Shake & KO 0.3x Slow-Mo (100% 72Hz Head-Tracking Safe!)
+    float battle_hitstop_rem      = 0.0f;
+    int   battle_impact_frames    = 0;
+    float battle_shake_amp        = 0.0f;
+    float battle_shake_phase      = 0.0f;
+    Vec3  battle_dyn_light_pos    = {0, 0, -1.5f};
+    Vec3  battle_dyn_light_col    = {0, 0, 0};
+    float battle_dyn_light_str    = 0.0f;
+
+    // Active 3-Stage Flagship Skill Runtime State
+    float battle_vfx_emit_acc     = 0.0f;
+    float bolt_regen_timer        = 0.0f;
+    MidpointArc3D thunder_arcs[5];        // 0 = Main Bolt, 1..4 = Forked Sub-Arcs (30ms Midpoint Displacement!)
+    DracoMeteorUnit draco_meteors[MAX_METEORS];
+    Vec3  draco_rift_pos          = {0, 1.5f, -2.0f};
+    float draco_rift_scale        = 0.0f;
+    float leaf_inst_mats[MAX_LEAF_INST * 16];
+    int   leaf_inst_count         = 0;
+
+    BattleCombatant combatants[2];        // [0] = Player (我方), [1] = Opponent (对手)
+    BattleGroundDecal battle_decals[MAX_DECALS];
+    BattleVfxOrb battle_vfx[MAX_BATTLE_VFX];
+
+    // Legacy mirror aliases kept synced for telemetry/gaze compatibility
+    float pika_hp                 = 220.0f;
+    float pika_max_hp             = 220.0f;
+    float pika_hp_vis             = 220.0f;
     float enemy_hp                = 260.0f;
     float enemy_max_hp            = 260.0f;
     float enemy_hp_vis            = 260.0f;
-    bool  enemy_is_shiny          = false; // Round 2 unlocks Shiny Black Mega-Boss Charizard!
+    bool  enemy_is_shiny          = false;
+    Vec3  enemy_head_world        = {0.34f, -0.10f, -2.00f};
 
     Vec3  battle_fwd              = {0, 0, -1};
     Vec3  battle_right            = {1, 0, 0};
@@ -1832,35 +2095,6 @@ struct AppState {
     Vec3  battle_ui_fwd           = {0, 0, -1};
     Vec3  battle_ui_right         = {1, 0, 0};
     Vec3  battle_ui_up            = {0, 1, 0};
-
-    // Enemy Charizard Live 3D Transform, Animations & FK World Anchors
-    Vec3     enemy_pos            = {0.34f, -0.75f, -2.15f};
-    float    enemy_scale          = 0.48f;
-    float    enemy_yaw            = 0.0f;
-    int      enemy_anim           = EANIM_IDLE_BREATHE;
-    int      enemy_prev_anim      = EANIM_IDLE_BREATHE;
-    float    enemy_anim_time      = 0.0f;
-    float    enemy_prev_time      = 0.0f;
-    float    enemy_anim_blend     = 1.0f;
-    bool     has_enemy_pose       = false;
-    bool     use_enemy_snapshot   = false;
-    CharPose enemy_base_pose;
-    CharPose enemy_blend_from_pose;
-    float    enemy_blink_tmr      = 2.8f;
-    float    enemy_blink_dur      = 0.0f;
-    float    enemy_hit_flash      = 0.0f;
-    float    enemy_gpu_bone_mats[MAX_BONES * 16];
-    CharPose enemy_eval_pose;
-    Vec3     enemy_mouth_world    = {0.34f, -0.15f, -1.80f};
-    Vec3     enemy_head_world     = {0.34f, -0.10f, -2.00f};
-    Vec3     enemy_chest_world    = {0.34f, -0.35f, -2.10f};
-    Vec3     enemy_tail_tip_world = {0.34f, -0.68f, -3.10f};
-    Vec3     enemy_lclaw_world    = {0.52f, -0.45f, -2.00f};
-    Vec3     enemy_rclaw_world    = {0.16f, -0.45f, -2.00f};
-    Vec3     enemy_lwing_world    = {0.82f, -0.25f, -2.25f};
-    Vec3     enemy_rwing_world    = {-0.14f, -0.25f, -2.25f};
-    float     battle_vfx_emit_acc  = 0.0f;
-    BattleVfxOrb battle_vfx[MAX_BATTLE_VFX];
 };
 
 static AppState g_state;
@@ -1876,13 +2110,13 @@ struct PikaFeelConfig {
     float ear_tail_spring_damping       = 9.2f;
     float tail_anti_clip_gain           = 0.56f;
 
-    float hand_occlusion_grace_sec      = 0.085f;
-    float pinch_enter_dist_m            = 0.033f;
-    float pinch_exit_dist_m             = 0.046f;
+    float hand_occlusion_grace_sec      = 0.095f;
+    float pinch_enter_dist_m            = 0.036f;
+    float pinch_exit_dist_m             = 0.049f;
     float ui_top_hud_dist_m             = 0.52f;
-    float ui_direct_poke_radius_m       = 0.038f;
+    float ui_direct_poke_radius_m       = 0.045f;
     float ui_poke_rearm_dist_m          = 0.056f;
-    float ui_button_cooldown_sec        = 0.45f;
+    float ui_button_cooldown_sec        = 0.36f;
 
     float touch_session_lock_sec        = 2.50f;
     float touch_contact_grace_sec       = 0.34f;
@@ -1892,7 +2126,7 @@ struct PikaFeelConfig {
     float ambient_pika_interval_min_sec = 26.0f;
     float ambient_pika_interval_rand_sec= 14.0f;
 
-    float palm_summon_hold_sec          = 0.44f;
+    float palm_summon_hold_sec          = 0.34f;
     float palm_flip_jump_off_sec        = 0.48f;
     float side_cuddle_steady_hold_sec   = 0.52f;
     float side_cuddle_trigger_prob      = 0.58f;
@@ -1912,10 +2146,12 @@ struct PikaFeelConfig {
     float battle_enemy_damage_scale     = 1.00f;
 
     float dog_backflip_hold_sec         = 2.00f;
-    float dog_backflip_circle_rad       = 4.55f;
-    float dog_backflip_min_diam_m       = 0.042f;
-    float dog_fist_sit_hold_sec         = 0.58f;
-    float dog_down_press_vel_mps        = 0.30f;
+    float dog_backflip_circle_rad       = 4.25f;
+    float dog_backflip_min_diam_m       = 0.038f;
+    float dog_fist_sit_hold_sec         = 0.44f;
+    float dog_down_press_vel_mps        = 0.23f;
+    float default_floor_drop_m          = 1.22f;
+    float default_floor_fwd_m           = 1.02f;
 };
 
 static PikaFeelConfig g_feel;
@@ -1997,6 +2233,8 @@ static void apply_feel_config_text_locked(const char* text) {
                         else if (strcmp(key, "dog_backflip_min_diam_m") == 0)       g_feel.dog_backflip_min_diam_m       = clampf(v, 0.020f, 0.160f);
                         else if (strcmp(key, "dog_fist_sit_hold_sec") == 0)         g_feel.dog_fist_sit_hold_sec         = clampf(v, 0.25f, 2.00f);
                         else if (strcmp(key, "dog_down_press_vel_mps") == 0)        g_feel.dog_down_press_vel_mps        = clampf(v, 0.15f, 0.90f);
+                        else if (strcmp(key, "default_floor_drop_m") == 0)          g_feel.default_floor_drop_m          = clampf(v, 0.55f, 1.75f);
+                        else if (strcmp(key, "default_floor_fwd_m") == 0)           g_feel.default_floor_fwd_m           = clampf(v, 0.65f, 1.75f);
                     }
                 }
             }
@@ -2030,11 +2268,17 @@ static MeshGL g_joint_sphere_mesh;
 static MeshGL g_cyl_mesh;
 static MeshGL g_ring_mesh;
 static MeshGL g_quad_mesh;
+static MeshGL g_icosa_mesh;
+static MeshGL g_spiral_ribbon_mesh;
+static MeshGL g_leaf_inst_mesh;
+static GLuint g_leaf_inst_vbo = 0;
+static MeshGL g_bolt_dyn_mesh;
 
-static GLuint g_prog_skinned = 0;
-static GLuint g_prog_prop    = 0;
-static GLuint g_prog_tex     = 0;
-static GLuint g_prog_hand    = 0;
+static GLuint g_prog_skinned    = 0;
+static GLuint g_prog_prop       = 0;
+static GLuint g_prog_tex        = 0;
+static GLuint g_prog_hand       = 0;
+static GLuint g_prog_battle_vfx = 0;
 
 static GLuint g_info_textures[NUM_ANIMS]      = {0};
 static GLuint g_btn_textures[NUM_BUTTONS]     = {0};
@@ -2134,7 +2378,7 @@ in vec3 vCharPos;
 in vec2 vUV;
 
 uniform sampler2D uAlbedoTex;
-uniform int uMatSlot;          // 0=Body, 1=Cheek(1x4), 2=Mouth(2x4), 3=Eye(2x4)
+uniform int uMatSlot;          // 0=Body, 1=Cheek(1x4), 2=Mouth(2x4), 3=Eye, 4=Iris
 uniform vec2 uTileOffset;      // Sprite-sheet UV shift
 uniform vec3 uEyePos;
 uniform vec3 uLightPos;
@@ -2143,15 +2387,29 @@ uniform float uIronTailGlow;
 uniform float uSummonFlash;
 uniform vec3 uTouchGlowPos;
 uniform float uTouchGlowStr;
-uniform int uIsSpiritBeast;
+uniform int uIsSpiritBeast;    // 0=Pikachu, 1=SpiritBeast, 2=LegacyCharizard, 3=Official3DSAtlas
+uniform float uHitFlash;       // 0.15s Pure-White Fresnel HitFlash
+uniform vec4 uAuraRim;         // rgb=Elemental Rim Color, a=Intensity
+uniform vec3 uDynLightPos;
+uniform vec3 uDynLightCol;
+uniform float uDynLightStr;
+uniform int uImpactInvert;     // 2-Frame Black/White Stark Impact Frame
 
 out vec4 fragColor;
 
 void main() {
     vec2 uv = vUV;
     vec4 texCol;
-    if (uIsSpiritBeast == 2) {
-        // Boss Charizard: BodyA (0) & BodyB (1) are full [0,1] textures; Eye (3) is 4-row vertical atlas with symmetric U wrap!
+    if (uIsSpiritBeast == 3) {
+        // Official 3DS 1024x1024 Padded Atlas: Body/Fronds/Flower(0), 4-Row Eye(3), Pupil Iris(4)
+        if (uMatSlot == 3) {
+            vec2 eyeUV = vec2(uv.x, uv.y + uTileOffset.y);
+            texCol = textureLod(uAlbedoTex, eyeUV, 0.0);
+        } else {
+            texCol = texture(uAlbedoTex, uv);
+            if (texCol.a < 0.22) discard;
+        }
+    } else if (uIsSpiritBeast == 2) {
         if (uMatSlot == 3) {
             vec2 eyeUV = vec2(uv.x, clamp(uv.y, 0.008, 0.242) + uTileOffset.y);
             texCol = textureLod(uAlbedoTex, eyeUV, 0.0);
@@ -2175,51 +2433,57 @@ void main() {
     // Enhance Pokémon X/Y pastel yellow fur while keeping crimson-red cheeks, blacks & whites 100% pure!
     if (uIsSpiritBeast == 0) {
         if (albedo.r > 0.72 && albedo.g < albedo.r * 0.68) {
-            // Iconic Pikachu Red Cheek Pouches: keep rich, pure crimson-red, NEVER yellow!
             albedo = vec3(min(1.0, albedo.r * 1.06), albedo.g * 0.82, albedo.b * 0.82);
         } else {
             float sat = max(albedo.r, max(albedo.g, albedo.b)) - min(albedo.r, min(albedo.g, albedo.b));
             if (sat > 0.18 && albedo.r > albedo.b * 1.35 && albedo.g > albedo.r * 0.75) {
-                albedo = pow(albedo, vec3(0.92)) * vec3(1.06, 1.02, 0.88);
+                albedo = pow(max(albedo, vec3(0.0)), vec3(0.92)) * vec3(1.06, 1.02, 0.88);
             }
         }
-    } else if (uIsSpiritBeast == 2) {
-        // Crisp saturation boost for Charizard's flame-orange scales & teal wing membranes!
-        albedo = pow(max(albedo, vec3(0.0)), vec3(0.95)) * 1.04;
+    } else if (uIsSpiritBeast >= 2) {
+        albedo = pow(max(albedo, vec3(0.0)), vec3(0.94)) * 1.05;
     }
 
     vec3 N = normalize(vWorldNormal);
+    if (!gl_FrontFacing && uIsSpiritBeast == 3) N = -N;
     vec3 V = normalize(uEyePos - vWorldPos);
     vec3 L = normalize(uLightPos - vWorldPos);
     vec3 H = normalize(L + V);
 
     float ndl = dot(N, L);
-    // Warm anime cel-soft hybrid wrap lighting (never pitch-black on shadow side in AR!)
     float cel = smoothstep(-0.18, 0.22, ndl);
     vec3 shadowTint = (uIsSpiritBeast == 1) ? vec3(0.42, 0.58, 0.78)
-                    : ((uIsSpiritBeast == 2) ? vec3(0.68, 0.50, 0.42) : vec3(0.72, 0.58, 0.44));
+                    : ((uIsSpiritBeast >= 2) ? vec3(0.66, 0.52, 0.50) : vec3(0.72, 0.58, 0.44));
     vec3 litFactor = mix(shadowTint, vec3(1.06, 1.03, 0.98), 0.28 + 0.72 * cel);
     vec3 col = albedo * litFactor;
 
     bool isRedCheekCircle = (uIsSpiritBeast == 0 && uMatSlot == 1 && albedo.r > 0.70 && albedo.g < albedo.r * 0.70);
 
-    // Subtle warm golden rim light (crimson rim on red cheek circles; fiery orange rim on Boss Charizard!)
-    float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0);
+    float fresnel = pow(max(1.0 - max(dot(N, V), 0.0), 0.0), 3.0);
     vec3 rimCol = (uIsSpiritBeast == 1) ? vec3(0.55, 0.95, 1.00)
-                : ((uIsSpiritBeast == 2) ? vec3(1.00, 0.56, 0.18)
+                : ((uIsSpiritBeast >= 2) ? vec3(0.95, 0.82, 0.68)
                 : (isRedCheekCircle ? vec3(1.00, 0.24, 0.28) : vec3(1.00, 0.90, 0.50)));
-    col += rimCol * fresnel * 0.28;
+    col += rimCol * fresnel * 0.26;
 
-    // Glossy eye catchlight & sleek fur sheen
-    float spec = pow(max(dot(N, H), 0.0), (uMatSlot == 3) ? 48.0 : 22.0);
-    col += vec3(1.0, 0.98, 0.92) * spec * ((uMatSlot == 3) ? 0.35 : 0.08);
+    // Glossy eye catchlight & sleek skin/fur sheen
+    float spec = pow(max(dot(N, H), 0.0), (uMatSlot >= 3) ? 48.0 : 22.0);
+    col += vec3(1.0, 0.98, 0.92) * spec * ((uMatSlot >= 3) ? 0.35 : 0.08);
 
-    // Keep red cheek pouches strictly red (subtle ruby pulse only on the red circle, zero yellow tint!)
+    // Real-Time Dynamic Elemental Skill PointLight Illumination!
+    if (uDynLightStr > 0.01) {
+        vec3 dVec = uDynLightPos - vWorldPos;
+        float dDist = length(dVec);
+        vec3 dDir = dVec / max(dDist, 0.001);
+        float atten = uDynLightStr / (1.0 + dDist * dDist * 3.8);
+        float dDiff = max(dot(N, dDir), 0.0) * 0.75 + 0.25;
+        col += (albedo * 0.65 + vec3(0.35)) * uDynLightCol * dDiff * atten;
+        col += uDynLightCol * fresnel * atten * 0.55;
+    }
+
     if (isRedCheekCircle) {
         col = mix(col, vec3(1.00, 0.16, 0.20), clamp(0.16 + uCheekGlow * 0.28, 0.0, 0.42));
     }
 
-    // Action 07: Metallic Silver-Chrome Iron Tail Sheen on rear tail region!
     if (uIronTailGlow > 0.01 && vCharPos.z < -0.065) {
         float tailMask = smoothstep(-0.065, -0.135, vCharPos.z) * uIronTailGlow;
         float metalSpec = pow(max(dot(N, H), 0.0), 36.0);
@@ -2228,7 +2492,6 @@ void main() {
         col = mix(col, chrome, tailMask * 0.88);
     }
 
-    // Tactile Contact Glow where your real fingertip touches Pikachu (crimson glow on red cheeks!)
     if (uTouchGlowStr > 0.01) {
         float td = distance(vWorldPos, uTouchGlowPos);
         float tGlow = exp(-td * 34.0) * uTouchGlowStr;
@@ -2236,12 +2499,441 @@ void main() {
         col += tCol * tGlow * 0.52;
     }
 
-    // Action 24: PokéBall Materialization White-Gold Flash
+    // Elemental Charge Fresnel Aura (Golden Thunderbolt / Magenta Psychic / Cyan Frost)
+    if (uAuraRim.a > 0.01) {
+        float aFres = pow(max(1.0 - max(dot(N, V), 0.0), 0.0), 1.85);
+        col += uAuraRim.rgb * aFres * uAuraRim.a;
+    }
+
     if (uSummonFlash > 0.01) {
         col = mix(col, vec3(1.00, 0.96, 0.78), clamp(uSummonFlash, 0.0, 1.0));
     }
 
+    // 0.15s Pure-White Extreme Fresnel HitFlash Controller!
+    if (uHitFlash > 0.005) {
+        float hf = clamp(uHitFlash, 0.0, 1.0);
+        float wFres = 0.44 + 0.56 * pow(max(1.0 - max(dot(N, V), 0.0), 0.0), 1.45);
+        col = mix(col, vec3(1.0, 1.0, 1.0), clamp(hf * wFres * 1.38, 0.0, 1.0));
+    }
+
+    // 2-Frame High-Contrast Black & White Impact Frame!
+    if (uImpactInvert == 1) {
+        float lum = dot(col, vec3(0.299, 0.587, 0.114));
+        col = (lum > 0.42) ? vec3(0.05) : vec3(1.0);
+    }
+
     fragColor = vec4(col, 1.0);
+}
+)";
+
+// ============================================================================
+// Next-Gen Flagship 6-Elemental Ultimate VFX Shader (highp FBM, Voronoi, Rift,
+// Instanced Glowing-Vein Leaves, Chromatic Psychic Sphere & 5 Ground Decals!)
+// ============================================================================
+static const char* kBattleVfxVS = R"(#version 300 es
+precision highp float;
+precision highp int;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec2 aUV;
+layout(location = 3) in vec4 aInstCol0;
+layout(location = 4) in vec4 aInstCol1;
+layout(location = 5) in vec4 aInstCol2;
+layout(location = 6) in vec4 aInstCol3;
+
+uniform mat4 uVP;
+uniform mat4 uModel;
+uniform int uUseInstancing;
+
+out vec3 vLocalPos;
+out vec3 vWorldPos;
+out vec3 vWorldNormal;
+out vec2 vUV;
+flat out int vInstId;
+
+void main() {
+    mat4 m = (uUseInstancing == 1) ? mat4(aInstCol0, aInstCol1, aInstCol2, aInstCol3) : uModel;
+    vLocalPos = aPos;
+    vec4 wp = m * vec4(aPos, 1.0);
+    vWorldPos = wp.xyz;
+    vec3 wn = mat3(m) * aNormal;
+    float wlen = length(wn);
+    vWorldNormal = (wlen > 1e-5) ? (wn / wlen) : vec3(0.0, 1.0, 0.0);
+    vUV = aUV;
+    vInstId = gl_InstanceID;
+    gl_Position = uVP * wp;
+}
+)";
+
+static const char* kBattleVfxFS = R"(#version 300 es
+precision highp float;
+precision highp int;
+in vec3 vLocalPos;
+in vec3 vWorldPos;
+in vec3 vWorldNormal;
+in vec2 vUV;
+flat in int vInstId;
+
+uniform int uVfxMode;
+uniform vec4 uParamA;   // x=alpha/intensity, y=progress, z=seed/phase, w=extra
+uniform vec4 uColorA;
+uniform vec4 uColorB;
+uniform vec3 uEyePos;
+uniform float uTime;
+
+out vec4 fragColor;
+
+float hash31(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+float noise3d(vec3 x) {
+    vec3 i = floor(x);
+    vec3 f = fract(x);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(mix(hash31(i + vec3(0,0,0)), hash31(i + vec3(1,0,0)), f.x),
+            mix(hash31(i + vec3(0,1,0)), hash31(i + vec3(1,1,0)), f.x), f.y),
+        mix(mix(hash31(i + vec3(0,0,1)), hash31(i + vec3(1,0,1)), f.x),
+            mix(hash31(i + vec3(0,1,1)), hash31(i + vec3(1,1,1)), f.x), f.y), f.z);
+}
+
+float fbm3(vec3 p) {
+    float v = 0.0;
+    float a = 0.52;
+    for (int i = 0; i < 4; ++i) {
+        v += a * noise3d(p);
+        p = p * 2.03 + vec3(17.1, 31.7, 11.3);
+        a *= 0.5;
+    }
+    return v;
+}
+
+vec2 hash22(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+float voronoi2d(vec2 x) {
+    vec2 n = floor(x);
+    vec2 f = fract(x);
+    float md = 8.0;
+    for (int j = -1; j <= 1; ++j) {
+        for (int i = -1; i <= 1; ++i) {
+            vec2 g = vec2(float(i), float(j));
+            vec2 o = hash22(n + g);
+            o = 0.5 + 0.45 * sin(uTime * 5.0 + 6.2831 * o);
+            vec2 r = g + o - f;
+            md = min(md, dot(r, r));
+        }
+    }
+    return sqrt(max(md, 0.0));
+}
+
+float sdSegment2D(vec2 p, vec2 a, vec2 b) {
+    vec2 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-5), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+// Signed Distance to Kanji '大' (Dai) in [-1, 1]^2!
+float sdDaiKanji(vec2 p) {
+    // 1. Horizontal bar '一'
+    float d1 = sdSegment2D(p, vec2(-0.74, 0.18), vec2(0.74, 0.18)) - 0.095;
+    // 2. Center-top sweeping down-left '丿' (2-segment curve)
+    float d2a = sdSegment2D(p, vec2(0.0, 0.80), vec2(-0.14, 0.05)) - 0.095;
+    float d2b = sdSegment2D(p, vec2(-0.14, 0.05), vec2(-0.72, -0.78)) - 0.090;
+    // 3. Center sweeping down-right '捺'
+    float d3a = sdSegment2D(p, vec2(-0.02, 0.18), vec2(0.32, -0.32)) - 0.092;
+    float d3b = sdSegment2D(p, vec2(0.32, -0.32), vec2(0.76, -0.76)) - 0.095;
+    return min(d1, min(min(d2a, d2b), min(d3a, d3b)));
+}
+
+void main() {
+    vec3 N = normalize(vWorldNormal);
+    if (!gl_FrontFacing) N = -N;
+    vec3 V = normalize(uEyePos - vWorldPos);
+    float ndv = clamp(dot(N, V), 0.0, 1.0);
+    float fresnel = pow(max(1.0 - ndv, 0.0), 2.4);
+    float alpha = clamp(uParamA.x, 0.0, 1.0);
+
+    // Mode 0: Translucent Holographic AR Battle Arena Boundary Energy Ring (Preserves Pure Black Passthrough!)
+    if (uVfxMode == 0) {
+        vec2 p = vUV * 2.0 - 1.0;
+        float r = length(p);
+        if (r > 1.02) discard;
+        float ang = atan(p.y, p.x);
+        float outerRing = smoothstep(0.026, 0.0, abs(r - 0.95));
+        float innerRing = smoothstep(0.014, 0.0, abs(r - 0.84)) * 0.55;
+        float centerLine = smoothstep(0.012, 0.0, abs(p.y)) * step(r, 0.84) * 0.36;
+        float centerPoke = smoothstep(0.016, 0.0, abs(r - 0.22)) * 0.45;
+        float ticks = step(0.65, sin(ang * 36.0 + uTime * 1.4)) * smoothstep(0.05, 0.0, abs(r - 0.90)) * 0.40;
+        float sweep = 0.80 + 0.20 * sin(ang * 4.0 - uTime * 3.2);
+        float a = clamp((outerRing + innerRing + centerLine + centerPoke + ticks) * sweep * alpha, 0.0, 0.85);
+        if (a < 0.015) discard;
+        vec3 col = mix(uColorA.rgb, uColorB.rgb, outerRing * 0.7 + ticks);
+        fragColor = vec4(col, a);
+        return;
+    }
+
+    // Mode 1: fire_blast Multi-Layer 3D FBM Turbulence Solar Plasma (Fireball & 5-Pillar '大' Wall!)
+    if (uVfxMode == 1) {
+        vec3 q = vLocalPos * 3.4 + vec3(0.0, -uTime * 7.5, uTime * 2.8) + uParamA.z;
+        float turb = fbm3(q);
+        float core = clamp(1.18 - fresnel * 0.85 + (turb - 0.5) * 0.78, 0.0, 1.5);
+        vec3 col = mix(vec3(0.92, 0.12, 0.02), vec3(1.0, 0.52, 0.06), smoothstep(0.18, 0.65, core));
+        col = mix(col, vec3(1.0, 0.97, 0.80), smoothstep(0.68, 1.15, core));
+        float endFade = smoothstep(0.0, 0.08, vUV.y) * smoothstep(1.0, 0.90, vUV.y);
+        if (uParamA.w < 0.5) endFade = 1.0; // Sphere mode vs Cylinder pillar mode
+        float a = clamp((0.55 + 0.45 * turb) * endFade * alpha, 0.0, 1.0);
+        fragColor = vec4(col, a);
+        return;
+    }
+
+    // Mode 2: hydro_pump High-Brightness Fresnel Refractive Water Core
+    if (uVfxMode == 2) {
+        float flow = vUV.y * 12.0 - uTime * 22.0;
+        float caust = voronoi2d(vec2(vUV.x * 6.0, flow * 0.65));
+        float surge = 0.5 + 0.5 * sin(flow * 2.4 + caust * 4.0);
+        vec3 deepWater = vec3(0.02, 0.42, 0.96);
+        vec3 cyanRefract = vec3(0.32, 0.92, 1.00);
+        vec3 whiteFoam = vec3(0.94, 0.99, 1.00);
+        vec3 col = mix(deepWater, cyanRefract, fresnel * 0.85 + surge * 0.35);
+        col = mix(col, whiteFoam, pow(max(fresnel, 0.0), 1.8) * 0.75 + smoothstep(0.58, 0.85, caust) * 0.55);
+        float taper = smoothstep(0.0, 0.05, vUV.y) * smoothstep(1.0, 0.94, vUV.y);
+        fragColor = vec4(col, clamp((0.72 + 0.28 * fresnel) * taper * alpha, 0.0, 1.0));
+        return;
+    }
+
+    // Mode 3: hydro_pump Twin Counter-Rotating Voronoi Foam Spiral Ribbon
+    if (uVfxMode == 3) {
+        vec2 suv = vec2(vUV.x * 16.0 - uTime * 18.0, vUV.y * 2.5);
+        float vd = voronoi2d(suv);
+        float foam = smoothstep(0.22, 0.58, vd);
+        float edge = sin(clamp(vUV.y, 0.0, 1.0) * 3.14159265);
+        float ends = smoothstep(0.0, 0.08, vUV.x) * smoothstep(1.0, 0.88, vUV.x);
+        vec3 col = mix(vec3(0.18, 0.82, 1.0), vec3(1.0, 1.0, 1.0), foam * 0.85 + 0.25);
+        float a = clamp(edge * ends * (0.42 + 0.58 * foam) * alpha, 0.0, 1.0);
+        if (a < 0.02) discard;
+        fragColor = vec4(col, a);
+        return;
+    }
+
+    // Mode 4: thunderbolt Pure-White Core + Golden Bloom Corona & Sawtooth Current Ring
+    if (uVfxMode == 4) {
+        float cross = abs(vUV.y * 2.0 - 1.0);
+        if (uParamA.w > 0.5) {
+            // Sawtooth electric shockwave ring!
+            vec2 p = vUV * 2.0 - 1.0;
+            float r = length(p);
+            float ang = atan(p.y, p.x);
+            float saw = abs(fract(ang * 9.549 + uTime * 8.0) * 2.0 - 1.0) * 0.085;
+            float d = abs(r - (0.78 + saw));
+            float glow = exp(-d * 26.0);
+            if (glow < 0.02) discard;
+            vec3 col = mix(vec3(1.0, 0.82, 0.16), vec3(1.0, 1.0, 1.0), smoothstep(0.45, 0.92, glow));
+            fragColor = vec4(col, clamp(glow * alpha, 0.0, 1.0));
+            return;
+        }
+        float whiteCore = smoothstep(0.42, 0.0, cross);
+        float goldHalo  = pow(max(1.0 - cross, 0.0), 2.1);
+        float flicker   = 0.84 + 0.16 * sin(uTime * 92.0 + vUV.x * 28.0);
+        vec3 col = mix(vec3(1.0, 0.80, 0.14), vec3(1.0, 1.0, 1.0), whiteCore);
+        float a = clamp(goldHalo * flicker * alpha, 0.0, 1.0);
+        if (a < 0.02) discard;
+        fragColor = vec4(col, a);
+        return;
+    }
+
+    // Mode 5: leaf_storm GPU-Instanced Diamond Razor Leaf with Glowing Emerald Leaf-Veins!
+    if (uVfxMode == 5) {
+        vec2 lp = vUV * 2.0 - 1.0; // x across width [-1,1], y base-to-tip [-1,1]
+        float midrib = smoothstep(0.09, 0.0, abs(lp.x));
+        float latWave = abs(fract((lp.y - abs(lp.x) * 0.72) * 4.5) - 0.5);
+        float latVein = smoothstep(0.08, 0.0, latWave) * (1.0 - abs(lp.x) * 0.65);
+        float rimBlade = smoothstep(0.70, 0.98, abs(lp.x) + abs(lp.y) * 0.35);
+        float shimmer = 0.82 + 0.18 * sin(uTime * 14.0 + float(vInstId) * 1.7);
+        vec3 leafBase = mix(vec3(0.05, 0.56, 0.22), vec3(0.20, 0.94, 0.44), 0.45 + 0.55 * fresnel);
+        vec3 veinGlow = vec3(0.86, 1.00, 0.72);
+        vec3 col = mix(leafBase, veinGlow, clamp(midrib * 0.90 + latVein * 0.65 + rimBlade * 0.55, 0.0, 1.0)) * shimmer;
+        fragColor = vec4(col, alpha);
+        return;
+    }
+
+    // Mode 6: leaf_storm / draco_meteor Flowing Elemental Wind-Blade & Dragon Wake Ribbon
+    if (uVfxMode == 6) {
+        float edge = sin(clamp(vUV.y, 0.0, 1.0) * 3.14159265);
+        float ends = smoothstep(0.0, 0.10, vUV.x) * smoothstep(1.0, 0.82, vUV.x);
+        float streak = 0.62 + 0.38 * sin(vUV.x * 22.0 - uTime * 24.0 + vUV.y * 5.0);
+        vec3 col = mix(uColorA.rgb, uColorB.rgb, streak * edge);
+        float a = clamp(edge * ends * streak * alpha, 0.0, 1.0);
+        if (a < 0.015) discard;
+        fragColor = vec4(col, a);
+        return;
+    }
+
+    // Mode 7: draco_meteor Overhead Rotating Dark-Purple Dimensional Space Rift Vortex!
+    if (uVfxMode == 7) {
+        vec2 p = vUV * 2.0 - 1.0;
+        float r = length(p);
+        if (r > 1.0) discard;
+        float ang = atan(p.y, p.x);
+        float twist = ang + 5.8 / (r + 0.16) - uTime * 4.8;
+        float arms = 0.5 + 0.5 * sin(twist * 4.0);
+        float n = fbm3(vec3(p * 3.5, uTime * 1.6));
+        float rim = smoothstep(1.0, 0.72, r) * smoothstep(0.04, 0.22, r);
+        vec3 voidCore = vec3(0.05, 0.01, 0.10);
+        vec3 nebula   = mix(vec3(0.46, 0.06, 0.78), vec3(1.00, 0.24, 0.68), arms * n);
+        vec3 horizon  = vec3(1.00, 0.72, 0.96) * smoothstep(0.26, 0.10, abs(r - 0.22));
+        vec3 col = mix(voidCore, nebula, smoothstep(0.12, 0.42, r)) + horizon;
+        float a = clamp((smoothstep(1.0, 0.68, r) * (0.55 + 0.45 * arms * rim)) * alpha, 0.0, 0.96);
+        if (a < 0.02) discard;
+        fragColor = vec4(col, a);
+        return;
+    }
+
+    // Mode 8: draco_meteor Charred Volcanic Rock Core (w<0.5) & Multi-Layer FBM Dragon-Flame Cone (w>=0.5)
+    if (uVfxMode == 8) {
+        if (uParamA.w < 0.5) {
+            float cracks = fbm3(vLocalPos * 4.2 + uParamA.z);
+            float magma = smoothstep(0.54, 0.76, cracks);
+            vec3 basalt = vec3(0.11, 0.08, 0.08) * (0.5 + 0.5 * ndv);
+            vec3 lava   = mix(vec3(0.95, 0.20, 0.04), vec3(1.0, 0.88, 0.36), smoothstep(0.62, 0.80, cracks));
+            fragColor = vec4(mix(basalt, lava, magma) + vec3(0.9, 0.25, 0.1) * fresnel * 0.45, alpha);
+            return;
+        } else {
+            float n = fbm3(vec3(vUV.x * 8.0, vUV.y * 6.0 - uTime * 16.0, uParamA.z));
+            float body = (1.0 - vUV.y) * (0.55 + 0.45 * n);
+            vec3 c1 = vec3(0.68, 0.06, 0.28); // Deep dragon crimson-magenta
+            vec3 c2 = vec3(1.00, 0.48, 0.06); // Blazing orange
+            vec3 c3 = vec3(1.00, 0.96, 0.74); // Incandescent core
+            vec3 col = mix(c1, c2, smoothstep(0.15, 0.55, body));
+            col = mix(col, c3, smoothstep(0.58, 0.92, body));
+            float a = clamp(smoothstep(1.0, 0.12, vUV.y) * (0.45 + 0.55 * n) * alpha, 0.0, 0.95);
+            if (a < 0.02) discard;
+            fragColor = vec4(col, a);
+            return;
+        }
+    }
+
+    // Mode 9: psychic Chromatic-Dispersion Distortion Sphere (w<0.5) & Holographic Protractor Rings (w>=0.5)
+    if (uVfxMode == 9) {
+        if (uParamA.w < 0.5) {
+            float wave = vLocalPos.y * 9.0 - uTime * 9.5;
+            // True RGB Chromatic Dispersion across the psychic containment shell!
+            float frR = pow(max(1.0 - ndv + 0.06 * sin(wave), 0.0), 2.1);
+            float frG = pow(max(1.0 - ndv + 0.06 * sin(wave + 2.09), 0.0), 2.4);
+            float frB = pow(max(1.0 - ndv + 0.06 * sin(wave + 4.18), 0.0), 1.9);
+            vec3 col = vec3(frR * 1.0, frG * 0.36, frB * 0.98) + vec3(0.45, 0.85, 1.0) * pow(max(fresnel, 0.0), 3.5) * 0.55;
+            float a = clamp((0.18 + 0.72 * max(frR, frB)) * alpha, 0.0, 0.88);
+            fragColor = vec4(col, a);
+            return;
+        } else {
+            vec2 p = vUV * 2.0 - 1.0;
+            float r = length(p);
+            if (r > 1.02 || r < 0.62) discard;
+            float ang = atan(p.y, p.x);
+            float mainArc = smoothstep(0.022, 0.0, abs(r - 0.90));
+            float subArc  = smoothstep(0.014, 0.0, abs(r - 0.76)) * step(0.0, sin(ang * 3.0 + uTime * 5.0));
+            float degTicks = step(0.55, cos(ang * 72.0)) * smoothstep(0.055, 0.0, abs(r - 0.83)) * 0.75;
+            float majTicks = step(0.92, cos(ang * 12.0)) * smoothstep(0.095, 0.0, abs(r - 0.83));
+            float total = clamp(mainArc + subArc + degTicks + majTicks, 0.0, 1.2);
+            if (total < 0.03) discard;
+            vec3 col = mix(vec3(0.98, 0.18, 0.82), vec3(0.72, 0.96, 1.00), majTicks * 0.7 + mainArc * 0.35);
+            fragColor = vec4(col, clamp(total * alpha, 0.0, 0.96));
+            return;
+        }
+    }
+
+    // Mode 10..14: 5 Signature 3s-Fading Ground Decals!
+    if (uVfxMode >= 10 && uVfxMode <= 14) {
+        vec2 p = vUV * 2.0 - 1.0;
+        float r = length(p);
+        if (r > 1.0) discard;
+        float radialMask = smoothstep(1.0, 0.68, r);
+
+        if (uVfxMode == 10) {
+            // fire_blast Glowing '大' Kanji Magma Brand & Charred Scorch!
+            float d = sdDaiKanji(p * 1.12);
+            float emberGlow = smoothstep(0.08, -0.04, d);
+            float halo      = smoothstep(0.24, 0.0, d) * 0.65;
+            float charDisk  = smoothstep(0.92, 0.20, r) * 0.42;
+            float n = noise3d(vec3(p * 7.0, uTime * 1.5));
+            vec3 col = mix(vec3(0.06, 0.03, 0.02), vec3(0.96, 0.26, 0.04), halo * (0.7 + 0.3 * n));
+            col = mix(col, vec3(1.0, 0.86, 0.32), emberGlow * alpha);
+            float a = clamp(max(charDisk, halo + emberGlow) * radialMask * alpha, 0.0, 0.92);
+            if (a < 0.02) discard;
+            fragColor = vec4(col, a);
+            return;
+        }
+        if (uVfxMode == 11) {
+            // hydro_pump Reflective Wet Water Puddle + Capillary Ripples!
+            float n = noise3d(vec3(p * 3.8, 1.2));
+            float edge = r + (n - 0.5) * 0.24;
+            if (edge > 0.92) discard;
+            float rip = sin(r * 26.0 - uTime * 9.0) * 0.5 + 0.5;
+            float specRim = smoothstep(0.92, 0.78, edge) * smoothstep(0.62, 0.86, edge);
+            vec3 col = mix(vec3(0.05, 0.48, 0.88), vec3(0.68, 0.96, 1.00), rip * 0.42 + specRim * 0.65);
+            float a = clamp((0.46 + 0.28 * specRim) * alpha, 0.0, 0.82);
+            fragColor = vec4(col, a);
+            return;
+        }
+        if (uVfxMode == 12) {
+            // thunderbolt Radial Lichtenberg Cracked Lightning Scorch!
+            float ang = atan(p.y, p.x);
+            float jitter = (noise3d(vec3(r * 11.0, ang * 3.0, 2.5)) - 0.5) * 0.36;
+            float branches = abs(sin((ang + jitter) * 7.0));
+            float crack = smoothstep(0.14 * (1.1 - r * 0.5), 0.0, branches) * smoothstep(0.95, 0.08, r);
+            float centerBurn = exp(-r * 4.5);
+            float a = clamp((crack * 0.9 + centerBurn * 0.65) * radialMask * alpha, 0.0, 0.92);
+            if (a < 0.02) discard;
+            vec3 col = mix(vec3(0.12, 0.09, 0.04), vec3(1.0, 0.88, 0.28), clamp(crack + centerBurn * 0.5, 0.0, 1.0));
+            fragColor = vec4(col, a);
+            return;
+        }
+        if (uVfxMode == 13) {
+            // leaf_storm Rotating Emerald Leaf-Petal Rune Halo!
+            float ang = atan(p.y, p.x) + uTime * 1.8;
+            float petal = 0.68 + 0.16 * cos(ang * 6.0);
+            float ring1 = smoothstep(0.045, 0.0, abs(r - petal));
+            float ring2 = smoothstep(0.025, 0.0, abs(r - 0.44));
+            float veins = smoothstep(0.03, 0.0, abs(sin(ang * 6.0))) * step(r, petal) * 0.35;
+            float a = clamp((ring1 + ring2 + veins) * radialMask * alpha, 0.0, 0.90);
+            if (a < 0.02) discard;
+            vec3 col = mix(vec3(0.12, 0.88, 0.38), vec3(0.84, 1.00, 0.72), ring1 * 0.7);
+            fragColor = vec4(col, a);
+            return;
+        }
+        // Mode 14: draco_meteor Glowing Dark-Red Molten Magma Impact Crater!
+        float n = fbm3(vec3(p * 4.5, uParamA.z));
+        float rim = smoothstep(0.18, 0.0, abs(r - 0.72 + (n - 0.5) * 0.14));
+        float pit = smoothstep(0.70, 0.0, r);
+        float lavaVeins = smoothstep(0.48, 0.74, n) * pit;
+        vec3 col = mix(vec3(0.10, 0.03, 0.03), vec3(0.94, 0.16, 0.04), rim * 0.8 + lavaVeins);
+        col = mix(col, vec3(1.0, 0.76, 0.22), lavaVeins * 0.75 * alpha);
+        float a = clamp((pit * 0.75 + rim * 0.85) * radialMask * alpha, 0.0, 0.92);
+        if (a < 0.02) discard;
+        fragColor = vec4(col, a);
+        return;
+    }
+
+    // Mode 15: 3D Physical Status Entities — Faceted Ice Crystal Shell (w<0.5) & Toxic Poison Bubble (w>=0.5)
+    if (uParamA.w < 0.5) {
+        vec3 dpx = dFdx(vWorldPos);
+        vec3 dpy = dFdy(vWorldPos);
+        vec3 flatN = normalize(cross(dpx, dpy));
+        float fIce = pow(max(1.0 - abs(dot(flatN, V)), 0.0), 1.7);
+        float specIce = pow(max(abs(dot(flatN, normalize(V + vec3(0.2, 0.8, 0.3)))), 0.0), 28.0);
+        vec3 col = mix(vec3(0.32, 0.82, 1.00), vec3(0.95, 0.99, 1.00), fIce * 0.75 + specIce);
+        fragColor = vec4(col, clamp((0.30 + 0.48 * fIce + 0.25 * specIce) * alpha, 0.0, 0.82));
+    } else {
+        float swirl = noise3d(vLocalPos * 3.2 + vec3(0.0, -uTime * 3.0, 0.0));
+        vec3 col = mix(vec3(0.45, 0.08, 0.72), vec3(0.88, 0.32, 1.00), fresnel * 0.8 + swirl * 0.3);
+        fragColor = vec4(col, clamp((0.32 + 0.58 * fresnel) * alpha, 0.0, 0.88));
+    }
 }
 )";
 
@@ -2684,6 +3376,227 @@ static void build_quad_mesh(MeshGL* out) {
     out->index_count = 6;
 }
 
+// Faceted Subdivided Icosahedron for 3D Ice Crystal Shell (FRZ) & Draco Meteor Volcanic Rock!
+static void build_icosa_crystal_mesh(MeshGL* out) {
+    const float t = (1.0f + sqrtf(5.0f)) * 0.5f;
+    Vec3 base_v[12] = {
+        {-1, t, 0}, { 1, t, 0}, {-1,-t, 0}, { 1,-t, 0},
+        { 0,-1, t}, { 0, 1, t}, { 0,-1,-t}, { 0, 1,-t},
+        { t, 0,-1}, { t, 0, 1}, {-t, 0,-1}, {-t, 0, 1}
+    };
+    for (int i = 0; i < 12; ++i) base_v[i] = v3_norm(base_v[i]);
+    const int base_f[20][3] = {
+        {0,11,5},{0,5,1},{0,1,7},{0,7,10},{0,10,11},
+        {1,5,9},{5,11,4},{11,10,2},{10,7,6},{7,1,8},
+        {3,9,4},{3,4,2},{3,2,6},{3,6,8},{3,8,9},
+        {4,9,5},{2,4,11},{6,2,10},{8,6,7},{9,8,1}
+    };
+    // Subdivide once -> 80 sharp faceted crystal triangles (240 unshared vertices for crisp flat facets!)
+    const int vcount = 240;
+    float* verts = (float*)malloc(vcount * 8 * sizeof(float));
+    uint16_t* idx = (uint16_t*)malloc(vcount * sizeof(uint16_t));
+    int vi = 0, ii = 0;
+    auto push_tri = [&](Vec3 a, Vec3 b, Vec3 c) {
+        Vec3 fn = v3_norm(v3_cross(v3_sub(b, a), v3_sub(c, a)));
+        Vec3 tri[3] = {a, b, c};
+        float uvs[3][2] = {{0.0f, 0.0f}, {1.0f, 0.0f}, {0.5f, 1.0f}};
+        for (int k = 0; k < 3; ++k) {
+            uint16_t vidx = (uint16_t)(vi / 8);
+            verts[vi++] = tri[k].x; verts[vi++] = tri[k].y; verts[vi++] = tri[k].z;
+            verts[vi++] = fn.x;     verts[vi++] = fn.y;     verts[vi++] = fn.z;
+            verts[vi++] = uvs[k][0]; verts[vi++] = uvs[k][1];
+            idx[ii++] = vidx;
+        }
+    };
+    auto pert = [](Vec3 p) -> Vec3 {
+        float spike = 1.0f + 0.08f * sinf(p.x * 7.0f + p.y * 5.0f - p.z * 9.0f);
+        return v3_scale(v3_norm(p), spike);
+    };
+    for (int f = 0; f < 20; ++f) {
+        Vec3 v0 = pert(base_v[base_f[f][0]]);
+        Vec3 v1 = pert(base_v[base_f[f][1]]);
+        Vec3 v2 = pert(base_v[base_f[f][2]]);
+        Vec3 m01 = pert(v3_add(v0, v1));
+        Vec3 m12 = pert(v3_add(v1, v2));
+        Vec3 m20 = pert(v3_add(v2, v0));
+        push_tri(v0, m01, m20);
+        push_tri(v1, m12, m01);
+        push_tri(v2, m20, m12);
+        push_tri(m01, m12, m20);
+    }
+    glGenVertexArrays(1, &out->vao);
+    glGenBuffers(1, &out->vbo);
+    glGenBuffers(1, &out->ibo);
+    glBindVertexArray(out->vao);
+    glBindBuffer(GL_ARRAY_BUFFER, out->vbo);
+    glBufferData(GL_ARRAY_BUFFER, vcount * 8 * sizeof(float), verts, GL_STATIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, out->ibo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, vcount * sizeof(uint16_t), idx, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 8 * sizeof(float), (void*)0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 8 * sizeof(float), (void*)(3 * sizeof(float)));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 8 * sizeof(float), (void*)(6 * sizeof(float)));
+    glBindVertexArray(0);
+    out->index_count = vcount;
+    free(verts);
+    free(idx);
+}
+
+// 3D Helical Spiral Ribbon along +Y [0..1] (Hydro Pump Voronoi spirals & Leaf Storm wind blades!)
+static void build_spiral_ribbon_mesh(MeshGL* out, int segs, float turns, float half_width) {
+    int vcount = (segs + 1) * 2;
+    int icount = segs * 6;
+    float* verts = (float*)malloc(vcount * 8 * sizeof(float));
+    uint16_t* idx = (uint16_t*)malloc(icount * sizeof(uint16_t));
+    int vi = 0;
+    for (int i = 0; i <= segs; ++i) {
+        float u = (float)i / (float)segs;
+        float theta = u * turns * 2.0f * PI_F;
+        float cx = cosf(theta), sz = sinf(theta);
+        // Inner & outer edges of helical ribbon at radius=1.0 around Y axis
+        for (int e = 0; e < 2; ++e) {
+            float off = (e == 0) ? -half_width : +half_width;
+            float r = 1.0f + off * 0.35f;
+            float y = u + off * 0.14f;
+            verts[vi++] = cx * r; verts[vi++] = y;    verts[vi++] = sz * r;
+            verts[vi++] = cx;     verts[vi++] = 0.2f; verts[vi++] = sz;
+            verts[vi++] = u;      verts[vi++] = (float)e;
+        }
+    }
+    int ii = 0;
+    for (int i = 0; i < segs; ++i) {
+        uint16_t p0 = (uint16_t)(i * 2);
+        idx[ii++] = p0;     idx[ii++] = p0 + 1; idx[ii++] = p0 + 2;
+        idx[ii++] = p0 + 1; idx[ii++] = p0 + 3; idx[ii++] = p0 + 2;
+    }
+    glGenVertexArrays(1, &out->vao);
+    glGenBuffers(1, &out->vbo);
+    glGenBuffers(1, &out->ibo);
+    glBindVertexArray(out->vao);
+    glBindBuffer(GL_ARRAY_BUFFER, out->vbo);
+    glBufferData(GL_ARRAY_BUFFER, vcount * 8 * sizeof(float), verts, GL_STATIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, out->ibo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, icount * sizeof(uint16_t), idx, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 8 * sizeof(float), (void*)0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 8 * sizeof(float), (void*)(3 * sizeof(float)));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 8 * sizeof(float), (void*)(6 * sizeof(float)));
+    glBindVertexArray(0);
+    out->index_count = icount;
+    free(verts);
+    free(idx);
+}
+
+// 3D Curved Diamond Razor-Leaf + Hardware GPU Instancing VBO (140 Leaves in 1 Draw Call!)
+static void build_instanced_leaf_mesh(MeshGL* out, GLuint* out_inst_vbo) {
+    // 6-vertex 3D creased diamond blade (base, left-edge, right-edge, mid-crest, upper-mid, sharp tip)
+    const float verts[] = {
+         0.00f, -1.00f,  0.02f,   0.0f, 0.0f, 1.0f,   0.50f, 0.00f, // 0: Stem base
+        -0.44f, -0.15f, -0.05f,  -0.3f, 0.0f, 0.95f,  0.00f, 0.42f, // 1: Left razor wing
+         0.00f, -0.10f,  0.07f,   0.0f, 0.0f, 1.0f,   0.50f, 0.45f, // 2: Center midrib ridge
+         0.44f, -0.15f, -0.05f,   0.3f, 0.0f, 0.95f,  1.00f, 0.42f, // 3: Right razor wing
+         0.00f,  1.00f, -0.03f,   0.0f, 0.1f, 0.99f,  0.50f, 1.00f  // 4: Razor tip
+    };
+    const uint16_t idx[] = {
+        0, 1, 2,   0, 2, 3,
+        1, 4, 2,   2, 4, 3
+    };
+    glGenVertexArrays(1, &out->vao);
+    glGenBuffers(1, &out->vbo);
+    glGenBuffers(1, &out->ibo);
+    glGenBuffers(1, out_inst_vbo);
+
+    glBindVertexArray(out->vao);
+    glBindBuffer(GL_ARRAY_BUFFER, out->vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, out->ibo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(idx), idx, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 8 * sizeof(float), (void*)0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 8 * sizeof(float), (void*)(3 * sizeof(float)));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 8 * sizeof(float), (void*)(6 * sizeof(float)));
+
+    // Per-instance mat4 attributes at locations 3, 4, 5, 6 (glVertexAttribDivisor = 1)
+    glBindBuffer(GL_ARRAY_BUFFER, *out_inst_vbo);
+    glBufferData(GL_ARRAY_BUFFER, MAX_LEAF_INST * 16 * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
+    for (int col = 0; col < 4; ++col) {
+        GLuint loc = (GLuint)(3 + col);
+        glEnableVertexAttribArray(loc);
+        glVertexAttribPointer(loc, 4, GL_FLOAT, GL_FALSE, 16 * sizeof(float), (void*)(col * 4 * sizeof(float)));
+        glVertexAttribDivisor(loc, 1);
+    }
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    out->index_count = 12;
+}
+
+// Dynamic Camera-Facing Volumetric Ribbon VAO for 30ms 3D Midpoint-Displacement Thunderbolt!
+static void init_dynamic_bolt_mesh(MeshGL* out) {
+    const int max_pts = DYN_BOLT_SEGS + 1;
+    const int vcount  = max_pts * 2;
+    const int icount  = DYN_BOLT_SEGS * 6;
+    uint16_t* idx = (uint16_t*)malloc(icount * sizeof(uint16_t));
+    int ii = 0;
+    for (int i = 0; i < DYN_BOLT_SEGS; ++i) {
+        uint16_t p0 = (uint16_t)(i * 2);
+        idx[ii++] = p0;     idx[ii++] = p0 + 1; idx[ii++] = p0 + 2;
+        idx[ii++] = p0 + 1; idx[ii++] = p0 + 3; idx[ii++] = p0 + 2;
+    }
+    glGenVertexArrays(1, &out->vao);
+    glGenBuffers(1, &out->vbo);
+    glGenBuffers(1, &out->ibo);
+    glBindVertexArray(out->vao);
+    glBindBuffer(GL_ARRAY_BUFFER, out->vbo);
+    glBufferData(GL_ARRAY_BUFFER, vcount * 8 * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, out->ibo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, icount * sizeof(uint16_t), idx, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 8 * sizeof(float), (void*)0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 8 * sizeof(float), (void*)(3 * sizeof(float)));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 8 * sizeof(float), (void*)(6 * sizeof(float)));
+    glBindVertexArray(0);
+    out->index_count = icount;
+    free(idx);
+}
+
+static void draw_dynamic_bolt_arc(const MidpointArc3D& arc, Vec3 eye_pos) {
+    if (!arc.active || arc.count < 2 || g_bolt_dyn_mesh.vao == 0) return;
+    int n = (arc.count > DYN_BOLT_SEGS + 1) ? (DYN_BOLT_SEGS + 1) : arc.count;
+    float verts[(DYN_BOLT_SEGS + 1) * 2 * 8];
+    int vi = 0;
+    for (int i = 0; i < n; ++i) {
+        Vec3 p = arc.pts[i];
+        Vec3 tang = (i + 1 < n) ? v3_sub(arc.pts[i + 1], p) : v3_sub(p, arc.pts[i - 1]);
+        if (v3_len(tang) < 1e-5f) tang = {0.0f, 1.0f, 0.0f};
+        else tang = v3_norm(tang);
+        Vec3 to_eye = v3_norm(v3_sub(eye_pos, p));
+        Vec3 side = v3_cross(tang, to_eye);
+        if (v3_len(side) < 1e-4f) side = {1.0f, 0.0f, 0.0f};
+        else side = v3_norm(side);
+        float u = (float)i / (float)(n - 1);
+        float taper = 1.0f - 0.35f * u;
+        float hw = arc.width * taper;
+        for (int e = 0; e < 2; ++e) {
+            Vec3 wp = v3_add(p, v3_scale(side, (e == 0 ? -hw : +hw)));
+            verts[vi++] = wp.x;     verts[vi++] = wp.y;     verts[vi++] = wp.z;
+            verts[vi++] = to_eye.x; verts[vi++] = to_eye.y; verts[vi++] = to_eye.z;
+            verts[vi++] = u;        verts[vi++] = (float)e;
+        }
+    }
+    glBindVertexArray(g_bolt_dyn_mesh.vao);
+    glBindBuffer(GL_ARRAY_BUFFER, g_bolt_dyn_mesh.vbo);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, n * 2 * 8 * sizeof(float), verts);
+    glDrawElements(GL_TRIANGLES, (n - 1) * 6, GL_UNSIGNED_SHORT, nullptr);
+}
+
 static float mat4_from_segment(float* out, Vec3 a, Vec3 b) {
     Vec3 diff = v3_sub(b, a);
     float len = v3_len(diff);
@@ -2844,9 +3757,64 @@ static bool load_pkmr_from_memory(int slot, const uint8_t* data, size_t len) {
         off += vbytes + ipadded;
     }
 
+    mdl.has_pkma = false;
+    for (int ci = 0; ci < NUM_PKMA_CLIPS; ++ci) {
+        if (mdl.pkma_clips[ci].trs_data) {
+            free(mdl.pkma_clips[ci].trs_data);
+            mdl.pkma_clips[ci].trs_data = nullptr;
+        }
+        mdl.pkma_clips[ci] = {};
+    }
+
+    // Optional Trailing Official 3DS PKMA v1 Skeletal Animation & Anchor Chunk!
+    if (off + 56 <= len && memcmp(data + off, "PKMA", 4) == 0) {
+        uint32_t pkma_ver = 0, nclips = 0;
+        int32_t  m_bone = -1, h_bone = -1, f_bone = -1;
+        memcpy(&pkma_ver, data + off + 4,  4);
+        memcpy(&nclips,   data + off + 8,  4);
+        memcpy(&m_bone,   data + off + 12, 4);
+        memcpy(&h_bone,   data + off + 16, 4);
+        memcpy(&f_bone,   data + off + 20, 4);
+        memcpy(&mdl.pkma_mouth_local, data + off + 24, 12);
+        memcpy(&mdl.pkma_hit_local,   data + off + 36, 12);
+        memcpy(&mdl.pkma_height_m,    data + off + 48, 4);
+        memcpy(&mdl.pkma_eye_step_v,  data + off + 52, 4);
+        off += 56;
+
+        if (pkma_ver == 1 && nclips > 0 && nclips <= NUM_PKMA_CLIPS) {
+            mdl.pkma_mouth_bone = m_bone;
+            mdl.pkma_hit_bone   = h_bone;
+            mdl.pkma_flame_bone = f_bone;
+            bool ok_clips = true;
+            for (uint32_t ci = 0; ci < nclips; ++ci) {
+                if (off + 12 > len) { ok_clips = false; break; }
+                uint32_t nsamp = 0, lp = 0;
+                float    cfps = 15.0f;
+                memcpy(&nsamp, data + off + 0, 4);
+                memcpy(&cfps,  data + off + 4, 4);
+                memcpy(&lp,    data + off + 8, 4);
+                off += 12;
+                size_t trs_bytes = (size_t)nsamp * (size_t)nb * 10u * sizeof(float);
+                if (nsamp == 0 || off + trs_bytes > len) { ok_clips = false; break; }
+                float* buf = (float*)malloc(trs_bytes);
+                if (!buf) { ok_clips = false; break; }
+                memcpy(buf, data + off, trs_bytes);
+                off += trs_bytes;
+
+                mdl.pkma_clips[ci].valid       = true;
+                mdl.pkma_clips[ci].num_samples = (int)nsamp;
+                mdl.pkma_clips[ci].fps         = (cfps > 1.0f) ? cfps : 15.0f;
+                mdl.pkma_clips[ci].loop        = (lp != 0);
+                mdl.pkma_clips[ci].trs_data    = buf;
+            }
+            mdl.has_pkma = ok_clips;
+        }
+    }
+
     mdl.ready = true;
-    LOGI("Loaded PKMR slot=%d bones=%d submeshes=%d (head=%d endHead=%d tail=%d)",
-         slot, mdl.num_bones, mdl.num_submeshes, mdl.idx_head, mdl.idx_end_head, mdl.idx_tail_tip);
+    LOGI("Loaded PKMR slot=%d bones=%d submeshes=%d pkma=%d (head=%d mouth=%d flame=%d height=%.2fm)",
+         slot, mdl.num_bones, mdl.num_submeshes, mdl.has_pkma ? 1 : 0,
+         mdl.idx_head, mdl.pkma_mouth_bone, mdl.pkma_flame_bone, mdl.pkma_height_m);
     return true;
 }
 
@@ -2889,6 +3857,39 @@ static void ensure_defaults_locked() {
     g_state.spatial_ui_expanded = false;
     g_state.ui_open_blend = 0.0f;
     g_state.defaults_ready = true;
+}
+
+static void teardown_glasses_control_unlocked(uint64_t gc_h, bool restore_ec, int saved_lv) {
+    if (!g_nr.loaded || gc_h == 0) return;
+    if (restore_ec && saved_lv > 0 && g_nr.NRGlassesControlSetElectrochromicLevel) {
+        int rc_res = g_nr.NRGlassesControlSetElectrochromicLevel(gc_h, saved_lv);
+        LOGI("[Electrochromic] Restored pre-game level=%d on exit (rc=%d)", saved_lv, rc_res);
+    }
+    if (g_nr.NRGlassesControlStop) g_nr.NRGlassesControlStop(gc_h);
+    if (g_nr.NRGlassesControlDestroy) g_nr.NRGlassesControlDestroy(gc_h);
+}
+
+static void sync_electrochromic_preference_locked() {
+    uint64_t gc_h = g_nr.glasses_ctrl_h;
+    if (!g_nr.loaded || gc_h == 0 || !g_nr.NRGlassesControlSetElectrochromicLevel) return;
+    bool want_clear = g_state.prefer_no_electrochromic && g_state.glass_in_foreground;
+    if (want_clear) {
+        int cur_lv = -1;
+        if (g_nr.NRGlassesControlGetElectrochromicLevel &&
+            g_nr.NRGlassesControlGetElectrochromicLevel(gc_h, &cur_lv) == 0 && cur_lv > 0) {
+            g_nr.saved_ec_level = cur_lv;
+        }
+        int rc_ec = g_nr.NRGlassesControlSetElectrochromicLevel(gc_h, 0);
+        g_nr.ec_overridden = true;
+        LOGI("[Electrochromic] Applied level=0 full-transparent in PikachuXR (saved=%d, rc=%d)", g_nr.saved_ec_level, rc_ec);
+    } else if (g_nr.ec_overridden) {
+        int restore_lv = (g_nr.saved_ec_level > 0) ? g_nr.saved_ec_level : (!g_state.prefer_no_electrochromic ? 1 : 0);
+        if (restore_lv > 0) {
+            int rc_ec = g_nr.NRGlassesControlSetElectrochromicLevel(gc_h, restore_lv);
+            LOGI("[Electrochromic] Restored level=%d (rc=%d)", restore_lv, rc_ec);
+        }
+        g_nr.ec_overridden = false;
+    }
 }
 
 static void teardown_handles_unlocked(
@@ -2950,6 +3951,26 @@ static bool query_hmd_optics_unlocked(JNIEnv* env, uint64_t hmd_h,
     return ok;
 }
 
+static bool  g_has_prev_head_rot = false;
+static float g_prev_head_rot[9]  = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+static int   g_perc_6dof_wait_attempts = 0;
+
+// Zero-ADB Diagnostic Snapshot State
+static char     g_diag_gl_renderer[128] = "uninitialized";
+static char     g_diag_gl_vendor[128]   = "uninitialized";
+static char     g_diag_gl_version[128]  = "uninitialized";
+static int      g_diag_max_tex_size     = 0;
+static int      g_diag_vp_w             = 0;
+static int      g_diag_vp_h             = 0;
+static uint64_t g_diag_rendered_frames  = 0;
+static float    g_diag_smooth_fps       = 72.0f;
+static int      g_diag_last_api_rc      = 0;
+static int      g_diag_last_perc_rc     = 0;
+static int      g_diag_active_pid       = -1;
+static bool     g_diag_perc_is_6dof     = false;
+static bool     g_diag_has_6dof_cand    = false;
+static char     g_diag_perc_group[1024] = {0};
+
 static bool try_start_nrsdk_session_sync(JNIEnv* env, jobject activity_or_ctx) {
     pthread_mutex_lock(&g_session_lock);
     if (g_stop_requested) {
@@ -2957,8 +3978,35 @@ static bool try_start_nrsdk_session_sync(JNIEnv* env, jobject activity_or_ctx) {
         return false;
     }
     if (g_nr.session_active && g_nr.perception_active) {
-        pthread_mutex_unlock(&g_session_lock);
-        return true;
+        bool same_ctx = (g_nr_ctx_global != nullptr && activity_or_ctx != nullptr)
+                        ? (env->IsSameObject(g_nr_ctx_global, activity_or_ctx) == JNI_TRUE)
+                        : true;
+        bool has_live_6dof = false;
+        pthread_mutex_lock(&g_state.lock);
+        has_live_6dof = g_state.has_6dof_pose;
+        pthread_mutex_unlock(&g_state.lock);
+        if (same_ctx || has_live_6dof) {
+            pthread_mutex_unlock(&g_session_lock);
+            return true;
+        }
+        // New PikaGlassActivity arrived while previous context had zero live 6DoF poses: rebind cleanly!
+        LOGI("Rebinding NRSDK session to newly active GlassActivity context");
+        teardown_glasses_control_unlocked(g_nr.glasses_ctrl_h, g_nr.ec_overridden, g_nr.saved_ec_level);
+        teardown_handles_unlocked(g_nr.api_h, g_nr.session_active, g_nr.hmd_h, g_nr.perc_group_h,
+                                  g_nr.perc_h, g_nr.perception_active, g_nr.cfg_h, g_nr.hand_tracking_enabled, g_nr.head_h);
+        clear_jni_exc(env);
+        if (g_nr_ctx_global) {
+            env->DeleteGlobalRef(g_nr_ctx_global);
+            g_nr_ctx_global = nullptr;
+        }
+        pthread_mutex_lock(&g_state.lock);
+        g_nr.api_h = g_nr.hmd_h = g_nr.glasses_ctrl_h = g_nr.perc_group_h = g_nr.perc_h = g_nr.cfg_h = g_nr.head_h = 0;
+        g_nr.saved_ec_level = -1;
+        g_nr.ec_overridden = false;
+        g_nr.hmd_calibrated = g_nr.hand_tracking_enabled = g_nr.plane_finding_enabled = false;
+        g_nr.perception_active = g_nr.session_active = false;
+        g_has_prev_head_rot = false;
+        pthread_mutex_unlock(&g_state.lock);
     }
 
     if (!load_nrsdk_loader()) {
@@ -2999,9 +4047,9 @@ static bool try_start_nrsdk_session_sync(JNIEnv* env, jobject activity_or_ctx) {
         jobject ctx_arg = g_nr_ctx_global ? g_nr_ctx_global : activity_or_ctx;
 
         int rc = g_nr.NRAPICreate(ctx_arg, &api_h);
+        g_diag_last_api_rc = rc;
         clear_jni_exc(env);
         install_nebula_dlopen_hooks();
-        verify_nr_plane_api_abi();
         if (!g_nr.NRHandTrackingStop) {
             g_nr.NRHandTrackingStop = reinterpret_cast<PFN_NRHandTrackingStop>(dlsym(RTLD_DEFAULT, "NRHandTrackingStop"));
         }
@@ -3062,66 +4110,145 @@ static bool try_start_nrsdk_session_sync(JNIEnv* env, jobject activity_or_ctx) {
         }
     }
 
-    int candidate_pids[8] = {0};
-    int candidate_count = 0;
+    int sixdof_tier1[16] = {0}, sixdof_tier2[16] = {0}, sixdof_pids[16] = {0}, fallback_pids[16] = {0};
+    int tier1_cnt = 0, tier2_cnt = 0, sixdof_count = 0, fallback_count = 0;
+    int pcount = 0;
+    char group_info[1024] = {0};
+    size_t gpos = 0;
+
     if (g_nr.NRPerceptionGroupCreate) {
         if (perc_group_h == 0) {
             g_nr.NRPerceptionGroupCreate(&perc_group_h);
             clear_jni_exc(env);
         }
         if (perc_group_h != 0) {
-            int pcount = 0;
             g_nr.NRPerceptionGroupGetCount(perc_group_h, &pcount);
-            for (int pass = 0; pass < 2; ++pass) {
-                for (int i = 0; i < pcount && candidate_count < 8; ++i) {
-                    const char* desc = nullptr;
-                    uint32_t dlen = 0;
-                    uint64_t features = 0;
-                    int pid = 0;
-                    bool is_6dof = g_nr.NRPerceptionGroupCheckPerceptionType
-                                       ? g_nr.NRPerceptionGroupCheckPerceptionType(perc_group_h, i, 0)
-                                       : false;
-                    if (g_nr.NRPerceptionGroupGetDescription) {
-                        g_nr.NRPerceptionGroupGetDescription(perc_group_h, i, &desc, &dlen);
+            for (int i = 0; i < pcount && i < 32; ++i) {
+                const char* desc = nullptr;
+                uint32_t dlen = 0;
+                uint64_t features = 0;
+                int pid = 0;
+                bool type0_6dof = g_nr.NRPerceptionGroupCheckPerceptionType
+                                      ? g_nr.NRPerceptionGroupCheckPerceptionType(perc_group_h, i, 0)
+                                      : false;
+                bool type1_3dof = g_nr.NRPerceptionGroupCheckPerceptionType
+                                      ? g_nr.NRPerceptionGroupCheckPerceptionType(perc_group_h, i, 1)
+                                      : false;
+                if (g_nr.NRPerceptionGroupGetDescription) {
+                    g_nr.NRPerceptionGroupGetDescription(perc_group_h, i, &desc, &dlen);
+                }
+                if (g_nr.NRPerceptionGroupGetSupportedFeatures) {
+                    g_nr.NRPerceptionGroupGetSupportedFeatures(perc_group_h, i, &features);
+                }
+                g_nr.NRPerceptionGroupGetPerceptionId(perc_group_h, i, &pid);
+
+                // Strictly exclude Bluetooth/USB controller IMU, calibration, and 0DoF stubs!
+                bool desc_excluded = (desc && (strstr(desc, "controller") || strstr(desc, "motion")
+                                               || strstr(desc, "nio_") || strstr(desc, "NIO")
+                                               || strstr(desc, "bmw_") || strstr(desc, "calibration")
+                                               || strstr(desc, "ext_") || strstr(desc, "0dof") || strstr(desc, "0DoF")));
+                bool desc_3dof = (desc && (strstr(desc, "3dof") || strstr(desc, "3DoF") || strstr(desc, "3DOF") || strstr(desc, "_eis")));
+                bool desc_6dof = (desc && (strstr(desc, "6dof") || strstr(desc, "6DoF") || strstr(desc, "6DOF")
+                                           || strstr(desc, "slam") || strstr(desc, "SLAM") || strstr(desc, "dual_agent")));
+                bool is_true_6dof  = !desc_excluded && !desc_3dof && (type0_6dof || desc_6dof);
+                bool is_valid_3dof = !desc_excluded && !is_true_6dof && (type1_3dof || desc_3dof || features != 0);
+
+                if (gpos + 36 < sizeof(group_info)) {
+                    int n = snprintf(group_info + gpos, sizeof(group_info) - gpos,
+                                     "%s[%d:pid=%d,6d=%d,f=0x%llx,%s]",
+                                     (gpos > 0 ? " " : ""), i, pid, is_true_6dof ? 1 : 0,
+                                     (unsigned long long)features, (desc && desc[0]) ? desc : "null");
+                    if (n > 0) gpos += (size_t)n;
+                }
+                if (pid <= 0) continue;
+                if (is_true_6dof) {
+                    if (type0_6dof && features != 0) {
+                        if (tier1_cnt < 16) sixdof_tier1[tier1_cnt++] = pid;
+                    } else {
+                        if (tier2_cnt < 16) sixdof_tier2[tier2_cnt++] = pid;
                     }
-                    if (g_nr.NRPerceptionGroupGetSupportedFeatures) {
-                        g_nr.NRPerceptionGroupGetSupportedFeatures(perc_group_h, i, &features);
-                    }
-                    g_nr.NRPerceptionGroupGetPerceptionId(perc_group_h, i, &pid);
-                    bool prefer = is_6dof || (features != 0) || (desc && strstr(desc, "6dof"));
-                    if ((pass == 0 && prefer) || (pass == 1 && !prefer)) {
-                        candidate_pids[candidate_count++] = pid;
-                    }
+                } else if (is_valid_3dof) {
+                    if (fallback_count < 16) fallback_pids[fallback_count++] = pid;
                 }
             }
         }
     }
-    if (candidate_count == 0) {
-        candidate_pids[candidate_count++] = 1;
-        candidate_pids[candidate_count++] = 2;
+    for (int i = 0; i < tier1_cnt && sixdof_count < 16; ++i) sixdof_pids[sixdof_count++] = sixdof_tier1[i];
+    for (int i = 0; i < tier2_cnt && sixdof_count < 16; ++i) sixdof_pids[sixdof_count++] = sixdof_tier2[i];
+    if (sixdof_count == 0 && fallback_count == 0 && pcount == 0) {
+        sixdof_pids[sixdof_count++] = 1;
+        fallback_pids[fallback_count++] = 2;
     }
 
     uint64_t perc_h = 0;
     bool perc_active = false;
+    bool perc_is_6dof = false;
     int active_pid = -1;
-    for (int ci = 0; ci < candidate_count && !g_stop_requested; ++ci) {
-        int pid = candidate_pids[ci];
+    int last_perc_rc = 0;
+
+    // 1. Always try true 6DoF VI-SLAM candidates first!
+    for (int ci = 0; ci < sixdof_count && !g_stop_requested; ++ci) {
+        int pid = sixdof_pids[ci];
         uint64_t ph = 0;
         int rc_create = g_nr.NRPerceptionCreate(pid, &ph);
         clear_jni_exc(env);
         if (rc_create == 0 && ph != 0) {
             int rc_pstart = g_nr.NRPerceptionStart(ph);
+            last_perc_rc = rc_pstart;
             clear_jni_exc(env);
             if (rc_pstart == 0) {
                 perc_h = ph;
                 perc_active = true;
+                perc_is_6dof = true;
                 active_pid = pid;
+                g_perc_6dof_wait_attempts = 0;
                 break;
             } else if (g_nr.NRPerceptionDestroy) {
                 g_nr.NRPerceptionDestroy(ph);
                 clear_jni_exc(env);
             }
+        } else {
+            last_perc_rc = rc_create;
         }
+    }
+
+    // 2. Do NOT prematurely trap session in 3DoF during first ~6.0s (12 attempts) while Nebula releases SLAM cameras!
+    if (!perc_active) {
+        if (sixdof_count > 0 && g_perc_6dof_wait_attempts < 12) {
+            g_perc_6dof_wait_attempts++;
+        } else {
+            for (int ci = 0; ci < fallback_count && !g_stop_requested; ++ci) {
+                int pid = fallback_pids[ci];
+                uint64_t ph = 0;
+                int rc_create = g_nr.NRPerceptionCreate(pid, &ph);
+                clear_jni_exc(env);
+                if (rc_create == 0 && ph != 0) {
+                    int rc_pstart = g_nr.NRPerceptionStart(ph);
+                    last_perc_rc = rc_pstart;
+                    clear_jni_exc(env);
+                    if (rc_pstart == 0) {
+                        perc_h = ph;
+                        perc_active = true;
+                        perc_is_6dof = false;
+                        active_pid = pid;
+                        break;
+                    } else if (g_nr.NRPerceptionDestroy) {
+                        g_nr.NRPerceptionDestroy(ph);
+                        clear_jni_exc(env);
+                    }
+                } else {
+                    last_perc_rc = rc_create;
+                }
+            }
+        }
+    }
+
+    g_diag_last_perc_rc  = last_perc_rc;
+    g_diag_active_pid    = active_pid;
+    g_diag_perc_is_6dof  = perc_is_6dof;
+    g_diag_has_6dof_cand = (sixdof_count > 0);
+    if (group_info[0] != '\0') {
+        snprintf(g_diag_perc_group, sizeof(g_diag_perc_group), "%s", group_info);
     }
 
     uint64_t head_h = 0;
@@ -3129,7 +4256,6 @@ static bool try_start_nrsdk_session_sync(JNIEnv* env, jobject activity_or_ctx) {
     bool ht_enabled = false;
     bool pf_enabled = false;
     if (perc_active && perc_h != 0 && !g_stop_requested) {
-        verify_nr_plane_api_abi();
         if (!hmd_cal && hmd_h != 0) {
             if (query_hmd_optics_unlocked(env, hmd_h, local_fov, have_fov, local_eye_mat, have_eye_mat)) {
                 hmd_cal = true;
@@ -3139,21 +4265,17 @@ static bool try_start_nrsdk_session_sync(JNIEnv* env, jobject activity_or_ctx) {
             g_nr.NRHeadTrackingCreate(perc_h, &head_h);
             clear_jni_exc(env);
         }
+        bool want_hand_cv = false;
+        pthread_mutex_lock(&g_state.lock);
+        want_hand_cv = g_state.bare_hand_cv_enabled;
+        pthread_mutex_unlock(&g_state.lock);
+
         if (g_nr.NRConfigCreate) {
-            if (g_nr.NRConfigCreate(perc_h, &cfg_h) == 0 && cfg_h != 0) {
-                if (g_nr.NRConfigSetHandTrackingEnabled) {
-                    int rc_ht = g_nr.NRConfigSetHandTrackingEnabled(perc_h, cfg_h, true);
-                    clear_jni_exc(env);
-                    ht_enabled = (rc_ht == 0);
-                    LOGI("NRConfigSetHandTrackingEnabled(true) rc=%d", rc_ht);
-                }
-                if (g_nr.NRConfigSetTrackablePlaneFindingMode) {
-                    // 1 = NR_PLANE_FINDING_MODE_HORIZONTAL (floor, tables, chairs, beds!)
-                    int rc_pf = g_nr.NRConfigSetTrackablePlaneFindingMode(perc_h, cfg_h, 1);
-                    clear_jni_exc(env);
-                    pf_enabled = (rc_pf == 0);
-                    LOGI("NRConfigSetTrackablePlaneFindingMode(HORIZONTAL=1) rc=%d", rc_pf);
-                }
+            if (g_nr.NRConfigCreate(perc_h, &cfg_h) == 0 && cfg_h != 0 && g_nr.NRConfigSetHandTrackingEnabled) {
+                int rc_ht = g_nr.NRConfigSetHandTrackingEnabled(perc_h, cfg_h, want_hand_cv);
+                clear_jni_exc(env);
+                ht_enabled = want_hand_cv;
+                LOGI("NRConfigSetHandTrackingEnabled(%d) rc=%d", (int)want_hand_cv, rc_ht);
             }
         }
     }
@@ -3194,6 +4316,22 @@ static bool try_start_nrsdk_session_sync(JNIEnv* env, jobject activity_or_ctx) {
         g_perc_fail_streak = 0;
     }
 
+    uint64_t gc_h = g_nr.glasses_ctrl_h;
+    if (perc_active && gc_h == 0 && !g_stop_requested &&
+        g_nr.NRGlassesControlCreate && g_nr.NRGlassesControlStart) {
+        uint64_t tmp_gc = 0;
+        if (g_nr.NRGlassesControlCreate(&tmp_gc) == 0 && tmp_gc != 0) {
+            clear_jni_exc(env);
+            if (g_nr.NRGlassesControlStart(tmp_gc) == 0) {
+                clear_jni_exc(env);
+                gc_h = tmp_gc;
+            } else if (g_nr.NRGlassesControlDestroy) {
+                g_nr.NRGlassesControlDestroy(tmp_gc);
+                clear_jni_exc(env);
+            }
+        }
+    }
+
     pthread_mutex_lock(&g_state.lock);
     for (int e = 0; e < 2; ++e) {
         if (have_fov[e]) g_state.eye_fov[e] = local_fov[e];
@@ -3201,6 +4339,7 @@ static bool try_start_nrsdk_session_sync(JNIEnv* env, jobject activity_or_ctx) {
     }
     g_nr.api_h = api_h;
     g_nr.hmd_h = hmd_h;
+    g_nr.glasses_ctrl_h = gc_h;
     g_nr.perc_group_h = perc_group_h;
     g_nr.perc_h = perc_h;
     g_nr.cfg_h = cfg_h;
@@ -3211,6 +4350,10 @@ static bool try_start_nrsdk_session_sync(JNIEnv* env, jobject activity_or_ctx) {
     g_nr.perception_active = perc_active;
     g_nr.session_active = (api_h != 0);
     if (perc_active) {
+        g_state.glass_in_foreground = true;
+        g_state.ec_guard_timer = 0.0f;
+        g_state.ec_guard_stage = 0;
+        sync_electrochromic_preference_locked();
         snprintf(g_state.status_line, sizeof(g_state.status_line),
                  "6DoF+裸手+平面识别在线(ID=%d) | 皮卡丘空间伙伴就绪", active_pid);
     } else {
@@ -3231,6 +4374,9 @@ static void stop_nrsdk_session(JNIEnv* env) {
     uint64_t api_h = g_nr.api_h;
     bool session_started = g_nr.session_active;
     uint64_t hmd_h = g_nr.hmd_h;
+    uint64_t gc_h = g_nr.glasses_ctrl_h;
+    bool restore_ec = g_nr.ec_overridden;
+    int saved_ec = g_nr.saved_ec_level;
     uint64_t perc_group_h = g_nr.perc_group_h;
     uint64_t perc_h = g_nr.perc_h;
     bool perc_started = g_nr.perception_active;
@@ -3238,16 +4384,23 @@ static void stop_nrsdk_session(JNIEnv* env) {
     bool ht_enabled = g_nr.hand_tracking_enabled;
     uint64_t head_h = g_nr.head_h;
 
-    g_nr.api_h = g_nr.hmd_h = g_nr.perc_group_h = g_nr.perc_h = g_nr.cfg_h = g_nr.head_h = 0;
+    g_nr.api_h = g_nr.hmd_h = g_nr.glasses_ctrl_h = g_nr.perc_group_h = g_nr.perc_h = g_nr.cfg_h = g_nr.head_h = 0;
+    g_nr.saved_ec_level = -1;
+    g_nr.ec_overridden = false;
     g_nr.hmd_calibrated = g_nr.session_active = g_nr.perception_active = g_nr.hand_tracking_enabled = false;
     g_nr.plane_finding_enabled = false;
+    g_has_prev_head_rot = false;
     g_state.has_6dof_pose = false;
     g_state.anchored_6dof = false;
+    g_state.has_valid_head_pos = false;
     g_state.spatial_auto_started = false;
     g_state.spatial_ui_expanded = false;
     g_state.ui_open_blend = 0.0f;
     pthread_mutex_unlock(&g_state.lock);
 
+    if (g_nr.loaded && gc_h != 0) {
+        teardown_glasses_control_unlocked(gc_h, restore_ec, saved_ec);
+    }
     if (g_nr.loaded && (api_h != 0 || perc_h != 0 || hmd_h != 0 || perc_group_h != 0)) {
         teardown_handles_unlocked(api_h, session_started, hmd_h, perc_group_h, perc_h, perc_started, cfg_h, ht_enabled, head_h);
     }
@@ -3262,15 +4415,186 @@ static void stop_nrsdk_session(JNIEnv* env) {
     pthread_mutex_unlock(&g_session_lock);
 }
 
+static void reset_single_hand_tracking_locked(HandData& hd) {
+    hd.tracked = false;
+    hd.prev_tracked = false;
+    hd.lost_grace_tmr = 0.0f;
+    hd.ui_poke_armed = true;
+    hd.is_cmd_pointing = false;
+    hd.point_cmd_hold = 0.0f;
+    hd.point_cmd_armed = false;
+    hd.point_cmd_arm_rem = 0.0f;
+    hd.circle_pt_count = 0;
+    hd.pinching = false;
+    hd.just_pinched = false;
+    hd.just_released = false;
+    hd.mid_pinching = false;
+    hd.just_mid_pinched = false;
+    hd.ray_valid = false;
+    hd.ray_hover_btn = -1;
+    hd.ray_hover_toggle = false;
+    hd.ray_hover_char = false;
+    hd.in_rest_zone = false;
+    hd.rest_fade = 0.0f;
+    hd.pose = GEST_NONE;
+    hd.fist_hold = 0.0f;
+    hd.open_palm_hold = 0.0f;
+    hd.victory_hold = 0.0f;
+    hd.thumbs_up_hold = 0.0f;
+    hd.fist_rearm_needed = false;
+    hd.trail_count = 0;
+}
+
+// Validates NRHeadPoseGetPose 4x4 matrix, orthonormalizes SO(3) rotation so view matrix NEVER collapses
+// when looking straight down at close/featureless floors, and seamlessly rebases world anchors if VIO
+// snaps or resets head translation (>0.45m in 1 frame) on downward tracking recovery!
+static bool sanitize_and_accept_head_pose_locked(const NRMat4f& raw_in) {
+    for (int k = 0; k < 16; ++k) {
+        if (!isfinite(raw_in.m[k])) return false;
+    }
+    if (fabsf(raw_in.m[12]) > 60.0f || fabsf(raw_in.m[13]) > 60.0f || fabsf(raw_in.m[14]) > 60.0f) {
+        return false;
+    }
+
+    NRMat4f mat = raw_in;
+    if (g_state.z_sign < 0) {
+        mat.m[2] = -mat.m[2]; mat.m[6] = -mat.m[6];
+        mat.m[8] = -mat.m[8]; mat.m[9] = -mat.m[9];
+        mat.m[14] = -mat.m[14];
+    }
+
+    Vec3 c0 = {mat.m[0], mat.m[1], mat.m[2]};
+    Vec3 c1 = {mat.m[4], mat.m[5], mat.m[6]};
+    Vec3 c2 = {mat.m[8], mat.m[9], mat.m[10]};
+    float l0 = v3_len(c0), l1 = v3_len(c1), l2 = v3_len(c2);
+    if (l0 < 0.70f || l0 > 1.30f || l1 < 0.70f || l1 > 1.30f || l2 < 0.70f || l2 > 1.30f) {
+        return false; // Reject zeroed/degenerate VIO pose when looking down at blank surfaces!
+    }
+
+    // Gram-Schmidt SO(3) orthonormalization (guarantees exact rigid inverse in render_viewport_scene!)
+    Vec3 r = v3_scale(c0, 1.0f / l0);
+    Vec3 u_orth = v3_sub(c1, v3_scale(r, v3_dot(c1, r)));
+    float ul = v3_len(u_orth);
+    if (ul < 0.50f) return false;
+    Vec3 u = v3_scale(u_orth, 1.0f / ul);
+    Vec3 b = v3_cross(r, u);
+    if (v3_len(b) < 0.50f) return false;
+    b = v3_norm(b);
+
+    mat.m[0] = r.x; mat.m[4] = u.x; mat.m[8]  = b.x;
+    mat.m[1] = r.y; mat.m[5] = u.y; mat.m[9]  = b.y;
+    mat.m[2] = r.z; mat.m[6] = u.z; mat.m[10] = b.z;
+    mat.m[3] = 0.0f; mat.m[7] = 0.0f; mat.m[11] = 0.0f; mat.m[15] = 1.0f;
+
+    // Reject frozen exact-Identity or dead unchanging matrix before locking 6DoF!
+    if (!g_state.has_6dof_pose) {
+        float off_identity = fabsf(mat.m[0] - 1.0f) + fabsf(mat.m[5] - 1.0f) + fabsf(mat.m[10] - 1.0f) +
+                             fabsf(mat.m[1]) + fabsf(mat.m[2]) + fabsf(mat.m[4]) + fabsf(mat.m[6]) +
+                             fabsf(mat.m[8]) + fabsf(mat.m[9]) + fabsf(mat.m[12]) + fabsf(mat.m[13]) + fabsf(mat.m[14]);
+        if (off_identity < 1e-4f) {
+            return false;
+        }
+        const float cur_rot[9] = {
+            mat.m[0], mat.m[1], mat.m[2],
+            mat.m[4], mat.m[5], mat.m[6],
+            mat.m[8], mat.m[9], mat.m[10]
+        };
+        float rot_delta = 0.0f;
+        if (g_has_prev_head_rot) {
+            for (int ri = 0; ri < 9; ++ri) rot_delta += fabsf(cur_rot[ri] - g_prev_head_rot[ri]);
+        }
+        for (int ri = 0; ri < 9; ++ri) g_prev_head_rot[ri] = cur_rot[ri];
+        bool had_prev = g_has_prev_head_rot;
+        g_has_prev_head_rot = true;
+        if (!had_prev || rot_delta < 1e-6f) {
+            return false;
+        }
+    }
+
+    Vec3 new_pos = {mat.m[12], mat.m[13], mat.m[14]};
+    if (g_state.has_valid_head_pos) {
+        Vec3 delta = v3_sub(new_pos, g_state.last_valid_head_pos);
+        float jump_d = v3_len(delta);
+        if (jump_d > 0.45f) {
+            // VIO relocalized or snapped back to (0,0,0) during downward pitch -> rebase world so Pikachu stays rock-solid!
+            g_state.char_pos         = v3_add(g_state.char_pos, delta);
+            g_state.walk_target      = v3_add(g_state.walk_target, delta);
+            g_state.jump_start_pos   = v3_add(g_state.jump_start_pos, delta);
+            g_state.jump_end_pos     = v3_add(g_state.jump_end_pos, delta);
+            g_state.ball_drop_start  = v3_add(g_state.ball_drop_start, delta);
+            g_state.ball_drop_target = v3_add(g_state.ball_drop_target, delta);
+            g_state.pokeball_pos     = v3_add(g_state.pokeball_pos, delta);
+            g_state.hud_center       = v3_add(g_state.hud_center, delta);
+            g_state.floor_y         += delta.y;
+            g_state.fetch_ground_y  += delta.y;
+            for (int i = 0; i < MAX_PLATFORMS; ++i) {
+                if (g_state.platforms[i].active) {
+                    g_state.platforms[i].center = v3_add(g_state.platforms[i].center, delta);
+                }
+            }
+            if (g_state.battle_active) {
+                g_state.battle_ground_y    += delta.y;
+                g_state.battle_pika_home    = v3_add(g_state.battle_pika_home, delta);
+                g_state.battle_enemy_home   = v3_add(g_state.battle_enemy_home, delta);
+                g_state.battle_ui_center    = v3_add(g_state.battle_ui_center, delta);
+                g_state.combatants[0].home_pos = v3_add(g_state.combatants[0].home_pos, delta);
+                g_state.combatants[0].pos      = v3_add(g_state.combatants[0].pos, delta);
+                g_state.combatants[1].home_pos = v3_add(g_state.combatants[1].home_pos, delta);
+                g_state.combatants[1].pos      = v3_add(g_state.combatants[1].pos, delta);
+            }
+            g_state.spring_init = false;
+            LOGW("[HeadPoseGuard] Rebased VIO translation jump %.2fm seamlessly", jump_d);
+        }
+    }
+
+    g_state.head_pose = mat;
+    g_state.last_valid_head_pos = new_pos;
+    g_state.has_valid_head_pos = true;
+    g_state.has_6dof_pose = true;
+    g_state.head_pose_frames++;
+    if (!g_state.anchored_6dof) {
+        g_state.anchored_6dof = true;
+        g_state.needs_reanchor = true;
+    }
+    return true;
+}
+
 static void poll_nrsdk_tracking_locked(float dt) {
-    if (!g_nr.perception_active || g_nr.perc_h == 0) return;
+    if (!g_nr.perception_active || g_nr.perc_h == 0) {
+        if (!g_state.ext_glasses_connected && !g_state.has_6dof_pose && g_state.has_sensor_quat) {
+            quat_to_mat4(g_state.head_pose.m, g_state.sensor_quat);
+        }
+        return;
+    }
+
+    if (g_state.ec_sync_requested) {
+        g_state.ec_sync_requested = false;
+        sync_electrochromic_preference_locked();
+    } else if (g_nr.glasses_ctrl_h != 0 && g_state.prefer_no_electrochromic &&
+               g_state.glass_in_foreground && g_state.ec_guard_stage < 3) {
+        g_state.ec_guard_timer += dt;
+        const float kGuardMarks[3] = {0.55f, 1.25f, 2.20f};
+        if (g_state.ec_guard_timer >= kGuardMarks[g_state.ec_guard_stage]) {
+            g_state.ec_guard_stage++;
+            int cur_lv = -1;
+            if (g_nr.NRGlassesControlGetElectrochromicLevel &&
+                g_nr.NRGlassesControlGetElectrochromicLevel(g_nr.glasses_ctrl_h, &cur_lv) == 0 && cur_lv > 0) {
+                g_nr.saved_ec_level = cur_lv;
+                if (g_nr.NRGlassesControlSetElectrochromicLevel) {
+                    g_nr.NRGlassesControlSetElectrochromicLevel(g_nr.glasses_ctrl_h, 0);
+                }
+                g_nr.ec_overridden = true;
+                LOGI("[ElectrochromicGuard] Caught delayed auto-dim (lv=%d) -> restored level=0", cur_lv);
+            }
+        }
+    }
 
     uint64_t hmd_time = 0;
     if (g_nr.NRPerceptionGetHMDTimeNanos) {
         g_nr.NRPerceptionGetHMDTimeNanos(g_nr.perc_h, &hmd_time);
     }
 
-    // Iron Law 5: +14ms predictive 6DoF head pose
+    // Iron Law 5: +14ms predictive 6DoF head pose (with NaN/degenerate/jump protection!)
     if (g_nr.head_h != 0 && g_nr.NRHeadTrackingAcquireHeadPose && g_nr.NRHeadPoseGetPose) {
         uint64_t hp = 0;
         uint64_t query_time = (hmd_time > 0) ? (hmd_time + 14000000ULL) : 0ULL;
@@ -3282,25 +4606,30 @@ static void poll_nrsdk_tracking_locked(float dt) {
             NRMat4f mat;
             mat4_identity(mat.m);
             if (g_nr.NRHeadPoseGetPose(g_nr.perc_h, hp, &mat) == 0) {
-                if (g_state.z_sign < 0) {
-                    mat.m[2] = -mat.m[2]; mat.m[6] = -mat.m[6];
-                    mat.m[8] = -mat.m[8]; mat.m[9] = -mat.m[9];
-                    mat.m[14] = -mat.m[14];
-                }
-                g_state.head_pose = mat;
-                g_state.has_6dof_pose = true;
-                g_state.head_pose_frames++;
-                if (!g_state.anchored_6dof) {
-                    g_state.anchored_6dof = true;
-                    g_state.needs_reanchor = true;
-                }
+                sanitize_and_accept_head_pose_locked(mat);
             }
             g_nr.NRHeadPoseDestroy(g_nr.perc_h, hp);
         }
     }
 
-    // Poll 21/23/25/26 Bare-Hand Tracking with automatic layout alignment
-    if (g_nr.NRHandTrackingDataAcquire && g_nr.NRHandTrackingDataGetHandsCount) {
+    // Bare-Hand CV Switch (1:1 aligned with TokyoSkyWarXR: sleeps at boot, wakes cleanly on single-edge toggle!)
+    if (g_nr.cfg_h == 0 && g_nr.NRConfigCreate) {
+        g_nr.NRConfigCreate(g_nr.perc_h, &g_nr.cfg_h);
+    }
+    if (g_nr.cfg_h != 0 && g_nr.NRConfigSetHandTrackingEnabled &&
+        (g_nr.hand_tracking_enabled != g_state.bare_hand_cv_enabled || g_state.hand_cv_rearm_requested)) {
+        g_state.hand_cv_rearm_requested = false;
+        int rc_ht = g_nr.NRConfigSetHandTrackingEnabled(g_nr.perc_h, g_nr.cfg_h, g_state.bare_hand_cv_enabled);
+        g_nr.hand_tracking_enabled = g_state.bare_hand_cv_enabled;
+        if (!g_state.bare_hand_cv_enabled) {
+            reset_single_hand_tracking_locked(g_state.hands[0]);
+            reset_single_hand_tracking_locked(g_state.hands[1]);
+        }
+        LOGI("[HandSwitch] NRConfigSetHandTrackingEnabled(%d) rc=%d", (int)g_state.bare_hand_cv_enabled, rc_ht);
+    }
+
+    // Poll 21/23/25/26 Bare-Hand Tracking with automatic layout alignment (active when Gesture Switch is ON!)
+    if (g_state.bare_hand_cv_enabled && g_nr.NRHandTrackingDataAcquire && g_nr.NRHandTrackingDataGetHandsCount) {
         uint64_t hdata = 0;
         int rc = g_nr.NRHandTrackingDataAcquire(g_nr.perc_h, hmd_time, &hdata);
         if (rc != 0 || hdata == 0) {
@@ -3408,7 +4737,7 @@ static void poll_nrsdk_tracking_locked(float dt) {
                         hd.joints[dst_idx] = jp;
                     } else {
                         float spd = v3_dist(jp, hd.joints[dst_idx]) / fmaxf(0.004f, dt);
-                        float alpha = clampf(0.28f + spd * 1.45f, 0.25f, 0.92f);
+                        float alpha = clampf(0.36f + spd * 1.65f, 0.32f, 0.95f);
                         hd.joints[dst_idx] = v3_lerp(hd.joints[dst_idx], jp, alpha);
                     }
                 }
@@ -3527,20 +4856,20 @@ static void poll_nrsdk_tracking_locked(float dt) {
                     float d_pnk = v3_dist(hd.pinky_tip,  hd.wrist) / hand_span;
                     float d_thm = v3_dist(hd.thumb_tip,  hd.cjoints[5]) / hand_span;
 
-                    bool idx_ext = (cos_idx > 0.52f && d_idx > 1.42f);
-                    bool mid_ext = (cos_mid > 0.52f && d_mid > 1.42f);
-                    bool rng_ext = (cos_rng > 0.48f && d_rng > 1.36f);
-                    bool pnk_ext = (cos_pnk > 0.46f && d_pnk > 1.28f);
+                    bool idx_ext = (cos_idx > 0.45f && d_idx > 1.28f);
+                    bool mid_ext = (cos_mid > 0.45f && d_mid > 1.28f);
+                    bool rng_ext = (cos_rng > 0.40f && d_rng > 1.22f);
+                    bool pnk_ext = (cos_pnk > 0.38f && d_pnk > 1.16f);
 
-                    bool idx_curl = (cos_idx < 0.22f || d_idx < 1.24f);
-                    bool mid_curl = (cos_mid < 0.22f || d_mid < 1.24f);
-                    bool rng_curl = (cos_rng < 0.22f || d_rng < 1.20f);
-                    bool pnk_curl = (cos_pnk < 0.22f || d_pnk < 1.20f);
+                    bool idx_curl = (cos_idx < 0.28f || d_idx < 1.26f);
+                    bool mid_curl = (cos_mid < 0.28f || d_mid < 1.26f);
+                    bool rng_curl = (cos_rng < 0.28f || d_rng < 1.22f);
+                    bool pnk_curl = (cos_pnk < 0.30f || d_pnk < 1.20f);
 
-                    bool idx_fist = (cos_idx < 0.08f && v3_dist(hd.index_tip,  hd.palm_center) < hand_span * 1.02f);
-                    bool mid_fist = (cos_mid < 0.08f && v3_dist(hd.middle_tip, hd.palm_center) < hand_span * 1.02f);
-                    bool rng_fist = (cos_rng < 0.08f && v3_dist(hd.ring_tip,   hd.palm_center) < hand_span * 1.00f);
-                    bool pnk_fist = (cos_pnk < 0.08f && v3_dist(hd.pinky_tip,  hd.palm_center) < hand_span * 1.00f);
+                    bool idx_fist = (cos_idx < 0.12f && v3_dist(hd.index_tip,  hd.palm_center) < hand_span * 1.05f);
+                    bool mid_fist = (cos_mid < 0.12f && v3_dist(hd.middle_tip, hd.palm_center) < hand_span * 1.05f);
+                    bool rng_fist = (cos_rng < 0.12f && v3_dist(hd.ring_tip,   hd.palm_center) < hand_span * 1.03f);
+                    bool pnk_fist = (cos_pnk < 0.14f && v3_dist(hd.pinky_tip,  hd.palm_center) < hand_span * 1.03f);
                     bool all_four_fist = (idx_fist && mid_fist && rng_fist && pnk_fist);
 
                     int straight_cnt = (cos_idx > 0.30f ? 1 : 0) + (cos_mid > 0.30f ? 1 : 0) +
@@ -3601,14 +4930,15 @@ static void poll_nrsdk_tracking_locked(float dt) {
                         }
                         hd.open_palm_hold = hd.victory_hold = 0.0f;
                     } else if (idx_ext && mid_ext && rng_curl && pnk_curl &&
-                               v3_dist(hd.index_tip, hd.middle_tip) > 0.020f) {
+                               v3_dist(hd.index_tip, hd.middle_tip) > 0.018f) {
                         hd.pose = GEST_VICTORY_V;
                         hd.victory_hold += dt;
                         hd.fist_hold = hd.open_palm_hold = hd.thumbs_up_hold = 0.0f;
-                    } else if (idx_ext && mid_curl && rng_curl && pnk_curl) {
+                    } else if (idx_ext && mid_curl && rng_curl && !pnk_ext) {
                         hd.pose = GEST_POINTING;
                         hd.fist_hold = hd.open_palm_hold = hd.victory_hold = hd.thumbs_up_hold = 0.0f;
-                    } else if (idx_ext && mid_ext && rng_ext && pnk_ext) {
+                    } else if (idx_ext && mid_ext && (rng_ext || pnk_ext)) {
+                        // Matches TokyoSkyWarXR open-palm sensitivity (forgiving downward-fisheye pinky foreshortening!)
                         hd.pose = GEST_OPEN_PALM;
                         hd.open_palm_hold += dt;
                         hd.fist_hold = hd.victory_hold = hd.thumbs_up_hold = 0.0f;
@@ -3617,8 +4947,8 @@ static void poll_nrsdk_tracking_locked(float dt) {
                         hd.fist_hold = hd.open_palm_hold = hd.victory_hold = hd.thumbs_up_hold = 0.0f;
                     }
 
-                    hd.is_cmd_pointing = (cos_idx > 0.44f && d_idx > 1.32f &&
-                                          !mid_ext && !rng_ext && !pnk_ext && !hd.pinching);
+                    hd.is_cmd_pointing = (cos_idx > 0.40f && d_idx > 1.24f &&
+                                          !mid_ext && !rng_ext && !hd.pinching);
 
                     seen[slot] = true;
                     g_state.hand_frames++;
@@ -3674,9 +5004,10 @@ static void poll_nrsdk_tracking_locked(float dt) {
 // 5B. Room-Scale Environment Surface Recognition (NRSDK SLAM + Hand-Pat + Furniture AI)
 // ============================================================================
 static float wrap_angle_pi(float a) {
-    while (a >  PI_F) a -= 2.0f * PI_F;
-    while (a < -PI_F) a += 2.0f * PI_F;
-    return a;
+    if (!isfinite(a)) return 0.0f;
+    a = fmodf(a + PI_F, 2.0f * PI_F);
+    if (a < 0.0f) a += 2.0f * PI_F;
+    return a - PI_F;
 }
 
 static Vec3 get_char_up_world() {
@@ -3710,11 +5041,15 @@ static int classify_platform_kind_locked(float y) {
 
 static int register_or_update_platform_locked(uint64_t tid, int source, Vec3 center,
                                               float hx, float hz, float yaw, bool flash_glow) {
+    if (!v3_finite(center) || !isfinite(hx) || !isfinite(hz) || !isfinite(yaw)) return 0;
+    Vec3 head_ref = {g_state.head_pose.m[12], g_state.head_pose.m[13], g_state.head_pose.m[14]};
+    if (center.y < head_ref.y - 1.85f || center.y > head_ref.y + 0.35f) return 0;
+
     hx = clampf(hx, 0.16f, 1.25f);
     hz = clampf(hz, 0.16f, 1.25f);
 
-    // If very close to floor height, refine floor platform [0] instead of creating a duplicate!
-    if (source == 1 && center.y < g_state.floor_y + 0.18f) {
+    // If very close to floor height, refine floor platform [0] safely within human room bounds!
+    if (source == 1 && center.y < g_state.floor_y + 0.18f && center.y > head_ref.y - 1.65f) {
         if (!g_state.floor_from_slam || center.y < g_state.floor_y + 0.06f) {
             g_state.floor_y = g_state.floor_from_slam ? (g_state.floor_y * 0.7f + center.y * 0.3f) : center.y;
             g_state.floor_from_slam = true;
@@ -3830,8 +5165,12 @@ static void poll_nrsdk_planes_locked(float dt) {
             }
         }
 
+        if (track_state != 1) {
+            continue;
+        }
+
         NRMat4f pmat;
-        mat4_identity(pmat.m);
+        memset(pmat.m, 0, sizeof(pmat.m));
         int rc_pose = (g_nr.plane_api_arity == 3)
             ? reinterpret_cast<PFN_PlanePose_3>(g_nr.fn_NRTrackablePlaneGetCenterPose)(g_nr.perc_h, item_h, &pmat)
             : reinterpret_cast<PFN_PlanePose_2>(g_nr.fn_NRTrackablePlaneGetCenterPose)(item_h, &pmat);
@@ -3853,12 +5192,22 @@ static void poll_nrsdk_planes_locked(float dt) {
             }
         }
 
-        // Accept valid horizontal planes (normal Y > 0.78) within 3.2m of user
+        bool mat_ok = (rc_pose == 0 && rc_ex == 0 && rc_ez == 0 &&
+                       isfinite(ext_x) && isfinite(ext_z) && ext_x >= 0.25f && ext_x <= 12.0f && ext_z >= 0.25f && ext_z <= 12.0f);
+        for (int k = 0; mat_ok && k < 16; ++k) {
+            if (!isfinite(pmat.m[k])) mat_ok = false;
+        }
+        // Reject 7-float NRPosef or row-major structs masquerading as column-major NRMat4f!
+        if (mat_ok && (fabsf(pmat.m[3]) > 1e-3f || fabsf(pmat.m[7]) > 1e-3f ||
+                       fabsf(pmat.m[11]) > 1e-3f || fabsf(pmat.m[15] - 1.0f) > 1e-2f)) {
+            mat_ok = false;
+        }
+
         Vec3 plane_up = v3_norm({pmat.m[4], pmat.m[5], pmat.m[6] * (float)g_state.z_sign});
         Vec3 center = {pmat.m[12], pmat.m[13], pmat.m[14] * (float)g_state.z_sign};
-        if (rc_pose == 0 && rc_ex == 0 && rc_ez == 0 &&
-            fabsf(plane_up.y) > 0.78f && ext_x >= 0.22f && ext_z >= 0.22f &&
-            center.y < head_p.y - 0.15f && hypotf(center.x - head_p.x, center.z - head_p.z) < 3.2f) {
+        if (mat_ok && fabsf(plane_up.y) > 0.78f &&
+            center.y > head_p.y - 1.65f && center.y < head_p.y - 0.22f &&
+            hypotf(center.x - head_p.x, center.z - head_p.z) < 3.2f) {
             float pyaw = atan2f(pmat.m[8] * (float)g_state.z_sign, pmat.m[10] * (float)g_state.z_sign);
             register_or_update_platform_locked(tid ? tid : (uint64_t)(1000 + i), 1,
                                                center, ext_x * 0.5f, ext_z * 0.5f, pyaw, false);
@@ -3991,17 +5340,15 @@ static void grab_fetch_ball_in_hand_locked(int hand_idx) {
 
 // Launches the 3D Play Ball into the room & starts Pikachu's excited quadruped fetch sequence!
 static void launch_fetch_ball_throw_locked(Vec3 origin, Vec3 raw_vel, Vec3 head_p, Vec3 gaze_fwd) {
-    Vec3 h_fwd = {gaze_fwd.x, 0.0f, gaze_fwd.z};
-    float hl = v3_len(h_fwd);
-    h_fwd = (hl > 0.05f) ? v3_scale(h_fwd, 1.0f / hl) : Vec3{0.0f, 0.0f, -1.0f};
+    Vec3 h_fwd = extract_stable_horiz_fwd(g_state.head_pose.m, gaze_fwd);
 
     g_state.fetch_return_hand = -1;
     if (g_state.spatial_pet_mode) {
         if (!g_state.platforms[0].active) {
-            g_state.floor_y = head_p.y - 1.32f;
+            g_state.floor_y = head_p.y - g_feel.default_floor_drop_m;
             g_state.platforms[0].active = true;
             g_state.platforms[0].kind   = PLAT_FLOOR;
-            g_state.platforms[0].center = {head_p.x + h_fwd.x * 1.0f, g_state.floor_y, head_p.z + h_fwd.z * 1.0f};
+            g_state.platforms[0].center = {head_p.x + h_fwd.x * g_feel.default_floor_fwd_m, g_state.floor_y, head_p.z + h_fwd.z * g_feel.default_floor_fwd_m};
             g_state.platforms[0].half_x = 1.45f;
             g_state.platforms[0].half_z = 1.45f;
         }
@@ -4098,21 +5445,20 @@ static void play_anim_locked(int anim_idx) {
     }
 }
 
-// Starts the Opening 3D PokéBall Gravity Arc Drop from in front of player's eyes onto the floor!
+// Starts the Opening 3D Pokeball Gravity Arc Drop from in front of player's eyes onto a comfortable AR companion plane!
 static void start_pokeball_floor_drop_locked(Vec3 head_p, Vec3 gaze_fwd) {
-    Vec3 h_fwd = {gaze_fwd.x, 0.0f, gaze_fwd.z};
-    float h_len = v3_len(h_fwd);
-    h_fwd = (h_len > 0.05f) ? v3_scale(h_fwd, 1.0f / h_len) : Vec3{0.0f, 0.0f, -1.0f};
+    Vec3 h_fwd = extract_stable_horiz_fwd(g_state.head_pose.m, gaze_fwd);
 
-    if (!g_state.floor_from_slam) {
-        g_state.floor_y = head_p.y - 1.32f; // Comfortable floor depth for both standing & sitting!
+    if (!g_state.floor_from_slam || g_state.floor_y < head_p.y - 1.85f || g_state.floor_y > head_p.y - 0.55f) {
+        g_state.floor_y = head_p.y - g_feel.default_floor_drop_m; // ~1.22m below eye level on the real floor!
+        g_state.floor_from_slam = false;
     }
 
     EnvPlatform& fl = g_state.platforms[0];
     fl.active = true;
     fl.source = 0;
     fl.kind = PLAT_FLOOR;
-    fl.center = {head_p.x + h_fwd.x * 1.02f, g_state.floor_y, head_p.z + h_fwd.z * 1.02f};
+    fl.center = {head_p.x + h_fwd.x * g_feel.default_floor_fwd_m, g_state.floor_y, head_p.z + h_fwd.z * g_feel.default_floor_fwd_m};
     fl.half_x = 1.25f;
     fl.half_z = 1.25f;
     fl.yaw = atan2f(h_fwd.x, h_fwd.z);
@@ -4128,9 +5474,9 @@ static void start_pokeball_floor_drop_locked(Vec3 head_p, Vec3 gaze_fwd) {
     g_state.perch_hand_idx   = -1;
     g_state.jump_to_hand     = false;
 
-    // Launch PokéBall right in front of user's current FOV so their eyes follow it down to the floor!
+    // Launch Pokeball right in front of current gaze so your eyes follow it down onto the ~1.22m floor!
     g_state.ball_drop_start  = v3_add(head_p, v3_add(v3_scale(gaze_fwd, 0.48f), {0.0f, -0.02f, 0.0f}));
-    g_state.ball_drop_target = {head_p.x + h_fwd.x * 0.96f, g_state.floor_y, head_p.z + h_fwd.z * 0.96f};
+    g_state.ball_drop_target = {head_p.x + h_fwd.x * g_feel.default_floor_fwd_m, g_state.floor_y, head_p.z + h_fwd.z * g_feel.default_floor_fwd_m};
     g_state.drop_b1_sfx      = false;
     g_state.drop_b2_sfx      = false;
     g_state.drop_open_sfx    = false;
@@ -4208,18 +5554,16 @@ static void trigger_jump_to_hand_locked(int hand_idx) {
 
 // Spawns / refreshes surrounding Chair, Bed & Desk surfaces around the user for instant multi-level jumping!
 static void spawn_demo_furniture_platforms_locked(Vec3 head_p, Vec3 gaze_fwd) {
-    Vec3 h_fwd = {gaze_fwd.x, 0.0f, gaze_fwd.z};
-    float hl = v3_len(h_fwd);
-    h_fwd = (hl > 0.05f) ? v3_scale(h_fwd, 1.0f / hl) : Vec3{0.0f, 0.0f, -1.0f};
+    Vec3 h_fwd = extract_stable_horiz_fwd(g_state.head_pose.m, gaze_fwd);
     Vec3 h_right = {-h_fwd.z, 0.0f, h_fwd.x};
     float base_yaw = atan2f(h_fwd.x, h_fwd.z);
 
     // Ensure floor is active
     if (!g_state.platforms[0].active) {
-        g_state.floor_y = head_p.y - 1.32f;
+        g_state.floor_y = head_p.y - g_feel.default_floor_drop_m;
         g_state.platforms[0].active = true;
         g_state.platforms[0].kind = PLAT_FLOOR;
-        g_state.platforms[0].center = {head_p.x + h_fwd.x * 1.02f, g_state.floor_y, head_p.z + h_fwd.z * 1.02f};
+        g_state.platforms[0].center = {head_p.x + h_fwd.x * g_feel.default_floor_fwd_m, g_state.floor_y, head_p.z + h_fwd.z * g_feel.default_floor_fwd_m};
         g_state.platforms[0].half_x = 1.25f;
         g_state.platforms[0].half_z = 1.25f;
     }
@@ -5398,7 +6742,6 @@ static float compute_3d_circle_sweep_rad(const HandData& hd, float now_t, float 
 static CharPose eval_idle_habit_pose(int habit_id, int sub_var, float t, bool on_palm, bool walking_now, bool is_spirit_beast) {
     CharPose p = eval_action_pose(0, t, is_spirit_beast);
     const float base_arm_rx = is_spirit_beast ? 0.0f : 0.42f;
-    const float base_arm_ry = is_spirit_beast ? 0.0f : -0.18f;
 
     switch (habit_id) {
         case HABIT_GENTLE_GAZE_YOU: {
@@ -6544,9 +7887,156 @@ static void solve_skeleton_and_zones_locked(float dt, Vec3 gaze_target_world) {
 }
 
 // ============================================================================
-// 6B. Boss Charizard Skeletal Animator, FK Solver & Turn-Based Pokémon Battle Engine
+// 6B. Next-Gen Symmetric 5-Pokémon Turn-Based AR Battle & 6-Ultimate VFX Engine
 // ============================================================================
-static void spawn_battle_vfx_locked(int kind, Vec3 pos, Vec3 vel, float size, float max_life, float spin = 0.0f) {
+struct SpeciesMeta {
+    int   model_slot;      // PKMR model slot (0=PikachuM, 4..7=Official 3DS PKMR+PKMA)
+    int   tex_norm_slot;   // g_char_textures index (Normal)
+    int   tex_shiny_slot;  // g_char_textures index (Shiny)
+    int   type1;
+    int   type2;
+    float base_hp;
+    float base_speed;
+    float target_ar_height_m; // ModelAdapter automatic AR combat height normalization!
+    int   default_moves[4];
+};
+
+static const SpeciesMeta kSpeciesTable[NUM_BATTLE_SPECIES] = {
+    // 0: ⚡ 皮卡丘 (Pikachu)
+    {0, 0,  5,  PTYPE_ELECTRIC, PTYPE_NONE,   220.0f, 112.0f, 0.44f,
+     {UMOVE_THUNDERBOLT, UMOVE_QUICK_ATTACK, UMOVE_IRON_TAIL, UMOVE_PSYCHIC}},
+    // 1: 🔥 喷火龙 (Charizard)
+    {4, 16, 17, PTYPE_FIRE,     PTYPE_FLYING, 265.0f, 100.0f, 0.76f,
+     {UMOVE_FIRE_BLAST, UMOVE_DRACO_METEOR, UMOVE_FLAMETHROWER, UMOVE_DRAGON_CLAW}},
+    // 2: 🌊 水箭龟 (Blastoise)
+    {5, 18, 19, PTYPE_WATER,    PTYPE_NONE,   280.0f,  78.0f, 0.68f,
+     {UMOVE_HYDRO_PUMP, UMOVE_ICE_BEAM, UMOVE_DRACO_METEOR, UMOVE_IRON_TAIL}},
+    // 3: 🍃 妙蛙花 (Venusaur)
+    {6, 20, 21, PTYPE_GRASS,    PTYPE_POISON, 275.0f,  80.0f, 0.66f,
+     {UMOVE_LEAF_STORM, UMOVE_SLUDGE_BOMB, UMOVE_PSYCHIC, UMOVE_THUNDERBOLT}},
+    // 4: 🔮 超梦 (Mewtwo)
+    {7, 22, 23, PTYPE_PSYCHIC,  PTYPE_NONE,   295.0f, 130.0f, 0.80f,
+     {UMOVE_PSYCHIC, UMOVE_FIRE_BLAST, UMOVE_THUNDERBOLT, UMOVE_HYDRO_PUMP}}
+};
+
+struct MoveMeta {
+    int   type;
+    float power;
+    bool  is_physical;
+    int   priority;
+    int   ailment;       // BattleStatusId
+    float ailment_prob;
+    float duration_sec;
+    int   sfx_arg;       // PokemonAudioEngine Dual-Layer Synth ID (type = 10)
+    int   pika_anim;     // Pikachu 24-action index when Pikachu casts this move
+};
+
+static const MoveMeta kMoveTable[NUM_UNIFIED_MOVES] = {
+    // 0: UMOVE_THUNDERBOLT (十万伏特)
+    {PTYPE_ELECTRIC,  95.0f, false, 0, BSTATUS_PAR,  0.25f, 1.62f, 0,  5},
+    // 1: UMOVE_FIRE_BLAST (大字爆炎)
+    {PTYPE_FIRE,     110.0f, false, 0, BSTATUS_BRN,  0.25f, 1.58f, 1, 19},
+    // 2: UMOVE_HYDRO_PUMP (高压水炮)
+    {PTYPE_WATER,    110.0f, false, 0, BSTATUS_NONE, 0.00f, 1.65f, 2,  7},
+    // 3: UMOVE_LEAF_STORM (飞叶风暴)
+    {PTYPE_GRASS,    115.0f, false, 0, BSTATUS_NONE, 0.00f, 1.70f, 3, 17},
+    // 4: UMOVE_DRACO_METEOR (流星群)
+    {PTYPE_DRAGON,   120.0f, false, 0, BSTATUS_NONE, 0.00f, 1.95f, 4,  5},
+    // 5: UMOVE_PSYCHIC (精神强念)
+    {PTYPE_PSYCHIC,   95.0f, false, 0, BSTATUS_NONE, 0.00f, 1.65f, 5, 14},
+    // 6: UMOVE_QUICK_ATTACK (电光一闪)
+    {PTYPE_NORMAL,    65.0f, true,  1, BSTATUS_NONE, 0.00f, 1.55f, 8,  8},
+    // 7: UMOVE_IRON_TAIL (铁尾)
+    {PTYPE_STEEL,    100.0f, true,  0, BSTATUS_NONE, 0.00f, 1.68f, 8,  6},
+    // 8: UMOVE_FLAMETHROWER (喷射火焰)
+    {PTYPE_FIRE,      90.0f, false, 0, BSTATUS_BRN,  0.20f, 1.65f, 9, 19},
+    // 9: UMOVE_DRAGON_CLAW (龙之爪)
+    {PTYPE_DRAGON,    85.0f, true,  0, BSTATUS_NONE, 0.00f, 1.62f, 8,  8},
+    // 10: UMOVE_ICE_BEAM (冰冻光束)
+    {PTYPE_ICE,       90.0f, false, 0, BSTATUS_FRZ,  0.30f, 1.60f, 6,  7},
+    // 11: UMOVE_SLUDGE_BOMB (污泥炸弹)
+    {PTYPE_POISON,    90.0f, false, 0, BSTATUS_PSN,  0.35f, 1.60f, 7,  7},
+    // 12: UMOVE_VOLT_TACKLE (伏特攻击)
+    {PTYPE_ELECTRIC, 120.0f, true,  0, BSTATUS_PAR,  0.20f, 1.75f, 10, 9}
+};
+
+// Full Canonical 18x18 Pokémon Type Effectiveness Chart (x2 encoded: 0=0x, 1=0.5x, 2=1x, 4=2x)
+static const uint8_t kTypeChartX2[18][18] = {
+    // Nor Fir Wat Ele Gra Ice Fig Poi Gro Fly Psy Bug Roc Gho Dra Dar Ste Fai
+    {  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  1,  0,  2,  2,  1,  2 }, // Normal
+    {  2,  1,  1,  2,  4,  4,  2,  2,  2,  2,  2,  4,  1,  2,  1,  2,  4,  2 }, // Fire
+    {  2,  4,  1,  2,  1,  2,  2,  2,  4,  2,  2,  2,  4,  2,  1,  2,  2,  2 }, // Water
+    {  2,  2,  4,  1,  1,  2,  2,  2,  0,  4,  2,  2,  2,  2,  1,  2,  2,  2 }, // Electric
+    {  2,  1,  4,  2,  1,  2,  2,  1,  4,  1,  2,  1,  4,  2,  1,  2,  1,  2 }, // Grass
+    {  2,  1,  1,  2,  4,  1,  2,  2,  4,  4,  2,  2,  2,  2,  4,  2,  1,  2 }, // Ice
+    {  4,  2,  2,  2,  2,  4,  2,  1,  2,  1,  1,  1,  4,  0,  2,  4,  4,  1 }, // Fighting
+    {  2,  2,  2,  2,  4,  2,  2,  1,  1,  2,  2,  2,  1,  1,  2,  2,  0,  4 }, // Poison
+    {  2,  4,  2,  4,  1,  2,  2,  4,  2,  0,  2,  1,  4,  2,  2,  2,  4,  2 }, // Ground
+    {  2,  2,  2,  1,  4,  2,  4,  2,  2,  2,  2,  4,  1,  2,  2,  2,  1,  2 }, // Flying
+    {  2,  2,  2,  2,  2,  2,  4,  4,  2,  2,  1,  2,  2,  2,  2,  0,  1,  2 }, // Psychic
+    {  2,  1,  2,  2,  4,  2,  1,  1,  2,  1,  4,  2,  2,  1,  2,  4,  1,  1 }, // Bug
+    {  2,  4,  2,  2,  2,  4,  1,  2,  1,  4,  2,  4,  2,  2,  2,  2,  1,  2 }, // Rock
+    {  0,  2,  2,  2,  2,  2,  2,  2,  2,  2,  4,  2,  2,  4,  2,  1,  2,  2 }, // Ghost
+    {  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  4,  2,  1,  0 }, // Dragon
+    {  2,  2,  2,  2,  2,  2,  1,  2,  2,  2,  4,  2,  2,  4,  2,  1,  2,  1 }, // Dark
+    {  2,  1,  1,  1,  2,  4,  2,  2,  2,  2,  2,  2,  4,  2,  2,  2,  1,  4 }, // Steel
+    {  2,  1,  2,  2,  2,  2,  4,  1,  2,  2,  2,  2,  2,  2,  4,  4,  1,  2 }  // Fairy
+};
+
+static float compute_type_effectiveness(int atk_type, int def_t1, int def_t2) {
+    if (atk_type < 0 || atk_type >= 18) return 1.0f;
+    float mult = 1.0f;
+    if (def_t1 >= 0 && def_t1 < 18) mult *= (float)kTypeChartX2[atk_type][def_t1] * 0.5f;
+    if (def_t2 >= 0 && def_t2 < 18 && def_t2 != def_t1) mult *= (float)kTypeChartX2[atk_type][def_t2] * 0.5f;
+    return mult;
+}
+
+static inline Quat quat_slerp_fast(Quat a, Quat b, float t) {
+    float dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    if (dot < 0.0f) {
+        dot = -dot;
+        b = {-b.x, -b.y, -b.z, -b.w};
+    }
+    Quat out;
+    if (dot > 0.9995f) {
+        out = {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t};
+    } else {
+        float th0 = acosf(clampf(dot, -1.0f, 1.0f));
+        float th  = th0 * t;
+        float sin_th0 = sinf(th0);
+        float s0 = cosf(th) - dot * sinf(th) / sin_th0;
+        float s1 = sinf(th) / sin_th0;
+        out = {a.x * s0 + b.x * s1, a.y * s0 + b.y * s1, a.z * s0 + b.z * s1, a.w * s0 + b.w * s1};
+    }
+    float len = sqrtf(out.x * out.x + out.y * out.y + out.z * out.z + out.w * out.w);
+    if (len > 1e-6f) { out.x /= len; out.y /= len; out.z /= len; out.w /= len; }
+    else out = {0, 0, 0, 1};
+    return out;
+}
+
+static int get_combatant_model_slot(const AppState::BattleCombatant& c) {
+    if (c.species == BSPEC_PIKACHU) {
+        return (g_state.current_form == 1) ? 1 : 0; // Respect Male/Female heart-tail preference!
+    }
+    int ms = kSpeciesTable[c.species].model_slot;
+    if (!g_models[ms].ready && c.species == BSPEC_CHARIZARD && g_models[3].ready) return 3;
+    return ms;
+}
+
+static float compute_combatant_normalized_scale(int side, int species, bool mono_phone) {
+    const SpeciesMeta& sm = kSpeciesTable[species];
+    int mslot = (species == BSPEC_PIKACHU) ? 0 : sm.model_slot;
+    float raw_h = (species == BSPEC_PIKACHU) ? 0.80f
+                : ((g_models[mslot].ready && g_models[mslot].pkma_height_m > 0.2f)
+                   ? g_models[mslot].pkma_height_m : 1.70f);
+    // Player near-side is closer to camera (1.15m), Enemy far-side is 2.15m -> subtle hero boost on far side!
+    float side_mul = (side == 1) ? 1.08f : 0.94f;
+    if (mono_phone) side_mul *= 0.80f;
+    return (sm.target_ar_height_m * side_mul) / fmaxf(0.25f, raw_h);
+}
+
+static void spawn_battle_vfx_ex_locked(int kind, Vec3 pos, Vec3 vel, Vec3 col, float size, float max_life,
+                                       float gravity = 0.0f, float bounce = 0.0f, float spin = 0.0f) {
     int slot = 0;
     float best_rem = 999.0f;
     for (int i = 0; i < MAX_BATTLE_VFX; ++i) {
@@ -6559,436 +8049,488 @@ static void spawn_battle_vfx_locked(int kind, Vec3 pos, Vec3 vel, float size, fl
     fx.kind     = kind;
     fx.pos      = pos;
     fx.vel      = vel;
+    fx.color    = col;
     fx.size     = size;
+    fx.gravity  = gravity;
+    fx.bounce   = bounce;
     fx.spin     = spin;
     fx.life     = 0.0f;
     fx.max_life = max_life;
 }
 
-static void play_enemy_anim_locked(int eanim) {
-    if (g_state.has_enemy_pose) {
-        g_state.enemy_blend_from_pose = g_state.enemy_base_pose;
-        g_state.use_enemy_snapshot    = true;
+static void spawn_ground_decal_locked(int kind, Vec3 pos, float radius, float yaw, float max_life = 3.0f) {
+    int slot = 0;
+    float best_rem = 999.0f;
+    for (int i = 0; i < MAX_DECALS; ++i) {
+        if (!g_state.battle_decals[i].active) { slot = i; break; }
+        float rem = g_state.battle_decals[i].max_life - g_state.battle_decals[i].life;
+        if (rem < best_rem) { best_rem = rem; slot = i; }
     }
-    if (g_state.enemy_anim != eanim) {
-        g_state.enemy_prev_anim  = g_state.enemy_anim;
-        g_state.enemy_prev_time  = g_state.enemy_anim_time;
-        g_state.enemy_anim       = eanim;
-        g_state.enemy_anim_time  = 0.0f;
-        g_state.enemy_anim_blend = 0.0f;
+    BattleGroundDecal& dc = g_state.battle_decals[slot];
+    dc.active   = true;
+    dc.kind     = kind;
+    dc.pos      = {pos.x, g_state.battle_ground_y + 0.005f, pos.z};
+    dc.radius   = radius;
+    dc.yaw      = yaw;
+    dc.life     = 0.0f;
+    dc.max_life = max_life;
+}
+
+// 5-Level Recursive Binary 3D Midpoint Displacement (`33` vertices) for Thunderbolt!
+static void generate_midpoint_arc_3d_locked(MidpointArc3D& arc, Vec3 p0, Vec3 p1, float jitter_amp, float width) {
+    arc.active = true;
+    arc.width  = width;
+    arc.count  = DYN_BOLT_SEGS + 1;
+    arc.pts[0] = p0;
+    arc.pts[DYN_BOLT_SEGS] = p1;
+
+    Vec3 chord = v3_sub(p1, p0);
+    Vec3 dir   = v3_norm(chord);
+    Vec3 ref_u = (fabsf(dir.y) < 0.90f) ? Vec3{0.0f, 1.0f, 0.0f} : Vec3{1.0f, 0.0f, 0.0f};
+    Vec3 perp1 = v3_norm(v3_cross(dir, ref_u));
+    Vec3 perp2 = v3_norm(v3_cross(dir, perp1));
+
+    int step = DYN_BOLT_SEGS;
+    float cur_amp = jitter_amp;
+    while (step >= 2) {
+        int half = step / 2;
+        for (int i = 0; i < DYN_BOLT_SEGS; i += step) {
+            Vec3 mid = v3_lerp(arc.pts[i], arc.pts[i + step], 0.5f);
+            float r1 = (next_rand01_locked() * 2.0f - 1.0f) * cur_amp;
+            float r2 = (next_rand01_locked() * 2.0f - 1.0f) * cur_amp;
+            arc.pts[i + half] = v3_add(mid, v3_add(v3_scale(perp1, r1), v3_scale(perp2, r2)));
+        }
+        cur_amp *= 0.52f;
+        step = half;
+    }
+}
+
+static void refresh_thunderbolt_arcs_locked(Vec3 start_p, Vec3 end_p) {
+    float span = fmaxf(0.25f, v3_dist(start_p, end_p));
+    generate_midpoint_arc_3d_locked(g_state.thunder_arcs[0], start_p, end_p, span * 0.14f, 0.024f);
+    // 4 Forked Secondary Sub-Arcs branching organically off the main bolt!
+    for (int f = 1; f <= 4; ++f) {
+        int branch_idx = 5 + f * 5;
+        Vec3 bp = g_state.thunder_arcs[0].pts[branch_idx];
+        Vec3 fork_end = v3_add(v3_lerp(bp, end_p, 0.58f),
+                               {(next_rand01_locked() - 0.5f) * span * 0.42f,
+                                (next_rand01_locked() - 0.35f) * span * 0.36f,
+                                (next_rand01_locked() - 0.5f) * span * 0.42f});
+        generate_midpoint_arc_3d_locked(g_state.thunder_arcs[f], bp, fork_end, span * 0.085f, 0.011f);
+    }
+}
+
+static void play_combatant_anim_locked(int side, int anim_id) {
+    AppState::BattleCombatant& c = g_state.combatants[side];
+    if (c.anim_id != anim_id) {
+        c.prev_anim_id   = c.anim_id;
+        c.prev_anim_time = c.anim_time;
+        c.anim_id        = anim_id;
+        c.anim_time      = 0.0f;
+        c.anim_blend     = 0.0f;
     } else {
-        g_state.enemy_anim_time  = 0.0f;
-        g_state.enemy_anim_blend = 0.0f;
+        c.anim_time  = 0.0f;
+        c.anim_blend = 0.0f;
+    }
+    if (side == 0 && c.species == BSPEC_PIKACHU) {
+        play_anim_locked(anim_id);
     }
 }
 
-static void build_enemy_world_matrix(float* out, float extra_scale = 1.0f) {
-    float sc = g_state.enemy_scale * extra_scale;
+static void build_combatant_world_matrix(int side, float* out) {
+    const AppState::BattleCombatant& c = g_state.combatants[side];
+    float sc = c.scale * c.summon_scale;
     Vec3 up_v    = {0.0f, 1.0f, 0.0f};
-    Vec3 z_front = {sinf(g_state.enemy_yaw), 0.0f, cosf(g_state.enemy_yaw)};
+    Vec3 z_front = {sinf(c.yaw), 0.0f, cosf(c.yaw)};
     Vec3 x_right = v3_norm(v3_cross(up_v, z_front));
-    float m_basis[16], m_sc[16];
+
+    // Apply damped battlefield shake + procedural lunge + knockback + psychic levitation!
+    float shk = g_state.battle_shake_amp * sinf(g_state.battle_shake_phase * 58.0f + side * 1.7f);
+    Vec3 wp = v3_add(c.pos, v3_add(c.lunge_off, c.knockback_off));
+    wp.y += c.levitate_y + c.levitate_jit.y;
+    wp.x += c.levitate_jit.x + shk * 0.55f;
+    wp.z += c.levitate_jit.z + shk * 0.35f;
+
+    float m_basis[16], m_pitch[16], m_rot[16], m_sc[16];
     mat4_identity(m_basis);
-    m_basis[0] = x_right.x; m_basis[4] = up_v.x; m_basis[8]  = z_front.x; m_basis[12] = g_state.enemy_pos.x;
-    m_basis[1] = x_right.y; m_basis[5] = up_v.y; m_basis[9]  = z_front.y; m_basis[13] = g_state.enemy_pos.y;
-    m_basis[2] = x_right.z; m_basis[6] = up_v.z; m_basis[10] = z_front.z; m_basis[14] = g_state.enemy_pos.z;
+    m_basis[0] = x_right.x; m_basis[4] = up_v.x; m_basis[8]  = z_front.x; m_basis[12] = wp.x;
+    m_basis[1] = x_right.y; m_basis[5] = up_v.y; m_basis[9]  = z_front.y; m_basis[13] = wp.y;
+    m_basis[2] = x_right.z; m_basis[6] = up_v.z; m_basis[10] = z_front.z; m_basis[14] = wp.z;
+
+    mat4_rotate_x(m_pitch, c.knockback_pitch);
+    mat4_mul(m_rot, m_basis, m_pitch);
     mat4_scale(m_sc, sc, sc, sc);
-    mat4_mul(out, m_basis, m_sc);
+    mat4_mul(out, m_rot, m_sc);
 }
 
-// Helper to apply symmetric Left (+X) & Right (-X) Dragon Wing beats on CharPose::lear_rot / rear_rot
-static void set_dragon_wings(CharPose& p, float lift_z, float sweep_fwd_y, float twist_x, float tip_curl = 0.0f) {
-    for (int k = 0; k < 3; ++k) {
-        float wf = 0.65f + 0.25f * (float)k;
-        float lz = lift_z * wf + (k == 2 ? tip_curl : 0.0f);
-        float ly = -sweep_fwd_y * wf;
-        p.lear_rot[k] = {twist_x * wf,  ly,  lz};
-        p.rear_rot[k] = {twist_x * wf, -ly, -lz};
+static void sample_pkma_clip_trs(const SkinnedModel& mdl, int clip_idx, float t_sec,
+                                 Vec3* out_t, Quat* out_q, Vec3* out_s) {
+    int ci = (clip_idx >= 0 && clip_idx < NUM_PKMA_CLIPS && mdl.pkma_clips[clip_idx].valid) ? clip_idx : 0;
+    const PkmaClip& cl = mdl.pkma_clips[ci];
+    if (!cl.valid || !cl.trs_data || cl.num_samples <= 0) {
+        for (int b = 0; b < mdl.num_bones; ++b) {
+            out_t[b] = mdl.bones[b].local_pos;
+            out_q[b] = mdl.bones[b].local_quat;
+            out_s[b] = {1.0f, 1.0f, 1.0f};
+        }
+        return;
+    }
+    float f = fmaxf(0.0f, t_sec) * cl.fps;
+    float max_f = (float)(cl.num_samples - 1);
+    if (cl.loop && max_f > 0.0f) {
+        f = fmodf(f, max_f);
+    } else if (f > max_f) {
+        f = max_f;
+    }
+    int f0 = (int)floorf(f);
+    int f1 = (f0 + 1 < cl.num_samples) ? (f0 + 1) : (cl.loop ? 0 : f0);
+    float frac = f - (float)f0;
+    int nb = mdl.num_bones;
+    const float* s0 = cl.trs_data + (size_t)f0 * (size_t)nb * 10u;
+    const float* s1 = cl.trs_data + (size_t)f1 * (size_t)nb * 10u;
+
+    for (int b = 0; b < nb; ++b) {
+        const float* a = s0 + b * 10;
+        const float* d = s1 + b * 10;
+        out_t[b] = v3_lerp({a[0], a[1], a[2]}, {d[0], d[1], d[2]}, frac);
+        out_q[b] = quat_slerp_fast({a[3], a[4], a[5], a[6]}, {d[3], d[4], d[5], d[6]}, frac);
+        out_s[b] = v3_lerp({a[7], a[8], a[9]}, {d[7], d[8], d[9]}, frac);
     }
 }
 
-static CharPose eval_enemy_charizard_pose(int anim_id, float t) {
-    CharPose p;
-    p.eye_tile = 0; // Row 0 = Fierce Open Blue Eyes
-
-    switch (anim_id) {
-        case EANIM_INTRO_ROAR: {
-            if (t < 0.85f) {
-                // Descend from the sky beating massive wings!
-                float u = t / 0.85f;
-                float flap = sinf(t * 14.0f);
-                p.waist_offset.y = (1.0f - smoothstepf(0.0f, 1.0f, u)) * 0.95f;
-                p.spine1_rot.x   = 0.12f;
-                p.head_rot.x     = 0.15f;
-                set_dragon_wings(p, flap * 0.42f, flap * 0.22f, 0.0f, -0.10f * flap);
-                p.lthigh_rot.x   = -0.25f * (1.0f - u);
-                p.rthigh_rot.x   = -0.25f * (1.0f - u);
-                p.summon_flash   = clampf(1.0f - t * 2.2f, 0.0f, 1.0f);
-            } else {
-                // Land heavily & throw head/chest back in a mighty Charizard Roar!
-                float rt = t - 0.85f;
-                float roar = sinf(clampf(rt / 1.35f, 0.0f, 1.0f) * PI_F);
-                p.waist_offset.y = -0.06f * sinf(clampf(rt / 0.30f, 0.0f, 1.0f) * PI_F);
-                p.spine1_rot.x   = -0.24f * roar;
-                p.spine2_rot.x   = -0.22f * roar;
-                p.head_rot       = {-0.32f * roar, sinf(rt * 9.0f) * 0.14f * roar, 0.0f};
-                set_dragon_wings(p, 0.28f * roar, -0.32f * roar, -0.10f * roar);
-                p.larm_rot       = {-0.35f * roar,  0.30f * roar,  0.22f * roar};
-                p.rarm_rot       = {-0.35f * roar, -0.30f * roar, -0.22f * roar};
-                p.eye_tile       = 1; // Glaring roar eyes!
-            }
-            for (int k = 0; k < 3; ++k) {
-                p.tail_rot[k] = {0.06f, sinf(t * 5.0f - k * 0.6f) * 0.26f, 0.0f};
-            }
-            break;
-        }
-        case EANIM_FLAMETHROWER: {
-            // 0..0.42s deep inhale rearing back -> 0.42..2.10s lean neck & jaws forward blasting fire!
-            if (t < 0.42f) {
-                float u = sinf((t / 0.42f) * PI_F * 0.5f);
-                p.spine1_rot.x = -0.22f * u;
-                p.spine2_rot.x = -0.18f * u;
-                p.head_rot.x   = -0.20f * u;
-                set_dragon_wings(p, 0.24f * u, -0.25f * u, 0.0f);
-            } else {
-                float bt = t - 0.42f;
-                float blast = smoothstepf(0.0f, 0.18f, bt) * (1.0f - smoothstepf(1.55f, 1.95f, bt));
-                float vib   = sinf(bt * 26.0f) * 0.025f * blast;
-                p.waist_offset.z = 0.10f * blast;
-                p.spine1_rot.x   = 0.26f * blast;
-                p.spine2_rot     = {0.28f * blast, sinf(bt * 3.8f) * 0.10f * blast, 0.0f};
-                p.head_rot       = {-0.14f * blast + vib, sinf(bt * 3.8f) * 0.14f * blast, 0.0f};
-                set_dragon_wings(p, 0.16f * blast + sinf(bt * 8.0f) * 0.06f, -0.28f * blast, 0.08f * blast);
-                p.larm_rot       = {0.20f * blast,  0.25f,  0.18f};
-                p.rarm_rot       = {0.20f * blast, -0.25f, -0.18f};
-                p.eye_tile       = 1;
-            }
-            for (int k = 0; k < 3; ++k) {
-                p.tail_rot[k] = {0.10f, sinf(t * 6.5f - k * 0.5f) * 0.22f, 0.0f};
-            }
-            break;
-        }
-        case EANIM_FIRE_BLAST: {
-            // Gather intense solar flame in jaws (0..0.55s) -> hurl the Great '大' Fire Blast!
-            if (t < 0.55f) {
-                float u = t / 0.55f;
-                p.spine1_rot.x = -0.28f * u;
-                p.spine2_rot.x = -0.20f * u;
-                p.head_rot.x   = -0.24f * u;
-                set_dragon_wings(p, 0.34f * u, -0.22f * u, -0.08f * u);
-                p.eye_tile = 1;
-            } else {
-                float st = t - 0.55f;
-                float snap = smoothstepf(0.0f, 0.14f, st) * (1.0f - smoothstepf(1.25f, 1.75f, st));
-                p.waist_offset.z = 0.14f * snap;
-                p.spine1_rot.x   = 0.32f * snap;
-                p.spine2_rot.x   = 0.26f * snap;
-                p.head_rot.x     = -0.18f * snap;
-                set_dragon_wings(p, 0.22f * snap, -0.34f * snap, 0.10f * snap);
-                p.larm_rot       = {-0.38f * snap,  0.34f,  0.22f};
-                p.rarm_rot       = {-0.38f * snap, -0.34f, -0.22f};
-                p.eye_tile       = 1;
-            }
-            for (int k = 0; k < 3; ++k) {
-                p.tail_rot[k] = {0.14f, sinf(t * 8.0f - k * 0.5f) * 0.26f, 0.0f};
-            }
-            break;
-        }
-        case EANIM_DRAGON_CLAW: {
-            // Flying lunge across arena + fierce Right-then-Left Dragon Claw slashes!
-            float flap = sinf(t * 15.0f);
-            set_dragon_wings(p, 0.18f + flap * 0.28f, -0.12f + flap * 0.16f, 0.0f);
-            p.eye_tile = 1;
-            if (t < 0.65f) {
-                float u = t / 0.65f;
-                p.waist_offset.y = sinf(u * PI_F) * 0.22f;
-                p.spine1_rot.x   = 0.24f * u;
-                p.rarm_rot       = {-0.75f * u, -0.35f * u, -0.40f * u};
-                p.larm_rot       = { 0.20f * u,  0.20f * u,  0.25f * u};
-            } else if (t < 1.45f) {
-                // Twin X-slashes!
-                float st = (t - 0.65f) / 0.80f;
-                float s1 = sinf(clampf(st * 2.0f, 0.0f, 1.0f) * PI_F);
-                float s2 = sinf(clampf(st * 2.0f - 0.85f, 0.0f, 1.0f) * PI_F);
-                p.spine1_rot     = {0.22f, (s1 - s2) * 0.36f, 0.0f};
-                p.head_rot.y     = (s1 - s2) * 0.20f;
-                p.rarm_rot       = {-0.55f + 0.95f * s1,  0.55f * s1, -0.25f};
-                p.rfore_rot      = {-0.30f * s1,  0.40f * s1, 0.0f};
-                p.larm_rot       = {-0.55f + 0.95f * s2, -0.55f * s2,  0.25f};
-                p.lfore_rot      = {-0.30f * s2, -0.40f * s2, 0.0f};
-            } else {
-                float u = clampf((t - 1.45f) / 0.70f, 0.0f, 1.0f);
-                p.waist_offset.y = sinf(u * PI_F) * 0.18f;
-                p.spine1_rot.x   = 0.15f * (1.0f - u);
-            }
-            for (int k = 0; k < 3; ++k) {
-                p.tail_rot[k] = {0.08f, sinf(t * 7.0f - k * 0.5f) * 0.24f, 0.0f};
-            }
-            break;
-        }
-        case EANIM_AIR_SLASH: {
-            // Powerful rhythmic double-wing gale sweeps hurling razor wind-blades!
-            float sweep = sinf(t * 9.2f);
-            p.waist_offset.y = 0.08f + fabsf(sweep) * 0.06f;
-            p.spine1_rot.x   = 0.12f * sweep;
-            p.head_rot.x     = -0.10f * sweep;
-            set_dragon_wings(p, -0.24f * sweep + 0.10f, 0.44f * sweep, 0.12f * sweep, 0.15f * sweep);
-            p.larm_rot       = {-0.22f,  0.25f,  0.20f};
-            p.rarm_rot       = {-0.22f, -0.25f, -0.20f};
-            p.eye_tile       = 1;
-            for (int k = 0; k < 3; ++k) {
-                p.tail_rot[k] = {0.06f, sinf(t * 6.0f - k * 0.5f) * 0.22f, 0.0f};
-            }
-            break;
-        }
-        case EANIM_HIT_FLINCH: {
-            // Heavy recoil stagger + >_< wincing eyes!
-            float shk = expf(-t * 2.8f);
-            float vib = sinf(t * 34.0f) * shk;
-            p.waist_offset   = {vib * 0.04f, -0.05f * shk, -0.16f * shk};
-            p.spine1_rot     = {-0.28f * shk, 0.22f * vib, 0.0f};
-            p.spine2_rot.x   = -0.22f * shk;
-            p.head_rot       = {-0.26f * shk, vib * 0.28f, 0.16f * shk};
-            set_dragon_wings(p, 0.22f * shk, 0.28f * shk, 0.0f);
-            p.larm_rot       = {-0.45f * shk, -0.30f * shk,  0.20f};
-            p.rarm_rot       = {-0.45f * shk,  0.30f * shk, -0.20f};
-            p.eye_tile       = 3; // Row 3 = >_< Pain Wince!
-            for (int k = 0; k < 3; ++k) {
-                p.tail_rot[k] = {-0.08f * shk, vib * 0.25f, 0.0f};
-            }
-            break;
-        }
-        case EANIM_FAINT_KO: {
-            // Defeated collapse + drooping wings + PokéBall return shrink!
-            float fall = smoothstepf(0.0f, 1.15f, t);
-            p.waist_offset.y = -0.32f * fall;
-            p.waist_rot.x    =  0.36f * fall;
-            p.spine1_rot.x   =  0.28f * fall;
-            p.head_rot       = {0.34f * fall, sinf(t * 4.0f) * 0.12f * (1.0f - fall), 0.15f * fall};
-            set_dragon_wings(p, -0.44f * fall, 0.15f * fall, 0.18f * fall);
-            p.lthigh_rot.x   = -0.58f * fall;
-            p.rthigh_rot.x   = -0.58f * fall;
-            p.lshin_rot.x    =  0.75f * fall;
-            p.rshin_rot.x    =  0.75f * fall;
-            p.eye_tile       = 3; // >_< KO eyes!
-            if (t > 1.45f) {
-                float ret = clampf((t - 1.45f) / 0.65f, 0.0f, 1.0f);
-                p.summon_flash = sinf(ret * PI_F) * 1.2f;
-                p.summon_scale = fmaxf(0.01f, 1.0f - smoothstepf(0.15f, 1.0f, ret));
-            }
-            break;
-        }
-        case EANIM_IDLE_BREATHE:
-        default: {
-            // Majestic Boss Charizard Battle Idle: deep chest breathing, slow powerful wing beats & S-wave tail!
-            float br   = sinf(t * 2.4f);
-            float wing = sinf(t * 2.4f - 0.4f);
-            float look = sinf(t * 1.1f);
-            p.waist_offset.y = 0.022f * br;
-            p.spine1_rot     = {0.05f + 0.035f * br, look * 0.05f, 0.0f};
-            p.spine2_rot     = {0.04f - 0.025f * br, look * 0.06f, 0.0f};
-            p.head_rot       = {-0.06f + 0.03f * br, look * 0.10f, sinf(t * 0.8f) * 0.04f};
-            set_dragon_wings(p, 0.06f + 0.16f * wing, -0.08f + 0.10f * wing, 0.0f, -0.06f * wing);
-            p.larm_rot       = {-0.14f + 0.04f * br,  0.14f,  0.10f};
-            p.rarm_rot       = {-0.14f + 0.04f * br, -0.14f, -0.10f};
-            for (int k = 0; k < 3; ++k) {
-                p.tail_rot[k] = {0.04f + 0.03f * sinf(t * 2.4f - k * 0.5f),
-                                 sinf(t * 2.8f - k * 0.72f) * 0.20f, 0.0f};
-            }
-            break;
-        }
-    }
-    return p;
-}
-
-static void solve_enemy_charizard_locked(float dt) {
-    const SkinnedModel& mdl = g_models[3]; // Slot 3 = Auto-Rigged Boss Charizard!
+// Evaluates GPU Skinning Palette + 3 Live Dynamic World Anchors for ANY of the 5 Species!
+static void solve_battle_combatant_locked(int side, float sim_dt) {
+    AppState::BattleCombatant& c = g_state.combatants[side];
+    int mslot = get_combatant_model_slot(c);
+    const SkinnedModel& mdl = g_models[mslot];
     if (!mdl.ready) return;
 
-    g_state.enemy_anim_time += dt;
-    g_state.enemy_prev_time += dt;
-    if (g_state.enemy_anim_blend < 1.0f) {
-        g_state.enemy_anim_blend = fminf(1.0f, g_state.enemy_anim_blend + dt * 5.0f);
+    // Freeze skeletal animation playback when encased in 3D Ice Crystal (STATUS_FRZ)!
+    float anim_dt = (c.status == BSTATUS_FRZ) ? 0.0f : sim_dt;
+    c.anim_time      += anim_dt;
+    c.prev_anim_time += anim_dt;
+    if (c.anim_blend < 1.0f) {
+        c.anim_blend = fminf(1.0f, c.anim_blend + anim_dt * 6.0f);
     }
-    if (g_state.enemy_hit_flash > 0.0f) {
-        g_state.enemy_hit_flash = fmaxf(0.0f, g_state.enemy_hit_flash - dt * 3.2f);
-    }
-
-    // Automatic Charizard Eye Blinking
-    g_state.enemy_blink_tmr -= dt;
-    if (g_state.enemy_blink_tmr <= 0.0f) {
-        g_state.enemy_blink_dur = 0.15f;
-        g_state.enemy_blink_tmr = 3.2f + next_rand01_locked() * 2.8f;
-    }
-    if (g_state.enemy_blink_dur > 0.0f) {
-        g_state.enemy_blink_dur = fmaxf(0.0f, g_state.enemy_blink_dur - dt);
+    if (c.hit_flash_rem > 0.0f) {
+        c.hit_flash_rem = fmaxf(0.0f, c.hit_flash_rem - sim_dt);
     }
 
-    CharPose cur_p = eval_enemy_charizard_pose(g_state.enemy_anim, g_state.enemy_anim_time);
-    if (g_state.enemy_anim_blend < 1.0f) {
-        CharPose prv_p = g_state.use_enemy_snapshot
-                       ? g_state.enemy_blend_from_pose
-                       : eval_enemy_charizard_pose(g_state.enemy_prev_anim, g_state.enemy_prev_time);
-        cur_p = blend_char_pose(prv_p, cur_p, smoothstepf(0.0f, 1.0f, g_state.enemy_anim_blend));
-    } else {
-        g_state.use_enemy_snapshot = false;
-    }
-    g_state.enemy_base_pose = cur_p;
-    g_state.has_enemy_pose  = true;
-    if (cur_p.eye_tile == 0 && g_state.enemy_blink_dur > 0.0f) {
-        cur_p.eye_tile = 2; // Row 2 = Closed Blinking Eyes
-    }
-    cur_p.summon_flash = fmaxf(cur_p.summon_flash, g_state.enemy_hit_flash);
-    g_state.enemy_eval_pose = cur_p;
+    // Spring-damped knockback recovery
+    c.knockback_vel   = v3_sub(c.knockback_vel, v3_scale(c.knockback_off, 85.0f * sim_dt));
+    c.knockback_vel   = v3_scale(c.knockback_vel, powf(0.0018f, sim_dt));
+    c.knockback_off   = v3_add(c.knockback_off, v3_scale(c.knockback_vel, sim_dt));
+    c.knockback_pitch *= powf(0.002f, sim_dt);
 
-    float char_world_mats[MAX_BONES][16];
-    for (int bi = 0; bi < mdl.num_bones; ++bi) {
-        const BoneInfo& b = mdl.bones[bi];
-        Vec3 c_rot = {0, 0, 0};
-        Vec3 c_off = {0, 0, 0};
-        int ci = (b.chain_idx < 0) ? 0 : ((b.chain_idx > 2) ? 2 : b.chain_idx);
+    // Automatic natural eye blinking
+    if (c.status != BSTATUS_FRZ) {
+        c.blink_tmr -= sim_dt;
+        if (c.blink_tmr <= 0.0f) {
+            c.blink_dur = 0.14f;
+            c.blink_tmr = 2.8f + next_rand01_locked() * 2.6f;
+        }
+        if (c.blink_dur > 0.0f) c.blink_dur = fmaxf(0.0f, c.blink_dur - sim_dt);
+    }
 
-        switch (b.role) {
-            case ROLE_WAIST:     c_rot = cur_p.waist_rot;  c_off = cur_p.waist_offset; break;
-            case ROLE_HIPS:      c_rot = cur_p.hips_rot;   break;
-            case ROLE_SPINE1:    c_rot = cur_p.spine1_rot; break;
-            case ROLE_SPINE2:    c_rot = cur_p.spine2_rot; break;
-            case ROLE_HEAD:      c_rot = cur_p.head_rot;   break;
-            case ROLE_EAR:       c_rot = (b.side >= 0) ? cur_p.lear_rot[ci] : cur_p.rear_rot[ci]; break;
-            case ROLE_SHOULDER:  c_rot = (b.side >= 0) ? cur_p.lsho_rot     : cur_p.rsho_rot;     break;
-            case ROLE_UPPER_ARM: c_rot = (b.side >= 0) ? cur_p.larm_rot     : cur_p.rarm_rot;     break;
-            case ROLE_FORE_ARM:  c_rot = (b.side >= 0) ? cur_p.lfore_rot    : cur_p.rfore_rot;    break;
-            case ROLE_HAND:      c_rot = (b.side >= 0) ? cur_p.lhand_rot    : cur_p.rhand_rot;    break;
-            case ROLE_THIGH:     c_rot = (b.side >= 0) ? cur_p.lthigh_rot   : cur_p.rthigh_rot;   break;
-            case ROLE_SHIN:      c_rot = (b.side >= 0) ? cur_p.lshin_rot    : cur_p.rshin_rot;    break;
-            case ROLE_FOOT:      c_rot = (b.side >= 0) ? cur_p.lfoot_rot    : cur_p.rfoot_rot;    break;
-            case ROLE_TAIL:      c_rot = cur_p.tail_rot[ci]; break;
-            default: break;
+    float m_world[16];
+    build_combatant_world_matrix(side, m_world);
+    c.ground_world = {m_world[12], g_state.battle_ground_y + 0.004f, m_world[14]};
+
+    // Case A: Official 3DS PKMA Rigged Pokémon (Charizard, Blastoise, Venusaur, Mewtwo)
+    if (mdl.has_pkma) {
+        Vec3 cur_t[MAX_BONES], prv_t[MAX_BONES];
+        Quat cur_q[MAX_BONES], prv_q[MAX_BONES];
+        Vec3 cur_s[MAX_BONES], prv_s[MAX_BONES];
+
+        sample_pkma_clip_trs(mdl, c.anim_id, c.anim_time, cur_t, cur_q, cur_s);
+        if (c.anim_blend < 1.0f) {
+            sample_pkma_clip_trs(mdl, c.prev_anim_id, c.prev_anim_time, prv_t, prv_q, prv_s);
+            float w = smoothstepf(0.0f, 1.0f, c.anim_blend);
+            for (int b = 0; b < mdl.num_bones; ++b) {
+                cur_t[b] = v3_lerp(prv_t[b], cur_t[b], w);
+                cur_q[b] = quat_slerp_fast(prv_q[b], cur_q[b], w);
+                cur_s[b] = v3_lerp(prv_s[b], cur_s[b], w);
+            }
         }
 
-        float r_char[9], rw0_t[9], tmp3[9], r_loc_delta[9], r_bind_loc[9], r_final_loc[9];
-        euler_yxz_to_mat3_col(r_char, c_rot);
-        mat3_transpose(rw0_t, b.world_rot);
-        mat3_mul(tmp3, rw0_t, r_char);
-        mat3_mul(r_loc_delta, tmp3, b.world_rot);
-        quat_to_mat3_col(r_bind_loc, b.local_quat);
-        mat3_mul(r_final_loc, r_bind_loc, r_loc_delta);
+        // Subtle procedural idle breathing layered onto root/waist!
+        float breathe = (c.status == BSTATUS_FRZ) ? 0.0f : (0.012f * sinf(g_state.battle_sim_time * 2.6f + side * 1.4f));
 
-        Vec3 t_loc = b.local_pos;
-        if (b.parent >= 0 && (fabsf(c_off.x) > 1e-6f || fabsf(c_off.y) > 1e-6f || fabsf(c_off.z) > 1e-6f)) {
-            float prw_t[9];
-            mat3_transpose(prw_t, mdl.bones[b.parent].world_rot);
-            t_loc = v3_add(t_loc, mat3_mul_vec(prw_t, c_off));
-        } else if (b.parent < 0) {
-            t_loc = v3_add(t_loc, c_off);
-        }
-
-        float L[16];
-        mat4_identity(L);
-        L[0] = r_final_loc[0]; L[4] = r_final_loc[3]; L[8]  = r_final_loc[6]; L[12] = t_loc.x;
-        L[1] = r_final_loc[1]; L[5] = r_final_loc[4]; L[9]  = r_final_loc[7]; L[13] = t_loc.y;
-        L[2] = r_final_loc[2]; L[6] = r_final_loc[5]; L[10] = r_final_loc[8]; L[14] = t_loc.z;
-
-        if (b.parent >= 0 && b.parent < bi) {
-            mat4_mul(char_world_mats[bi], char_world_mats[b.parent], L);
+        // Facial Eye Row: 0=Open, 1=Fierce Attack, 2=Blink, 3=Pain/KO (>_<)
+        if (c.anim_id == PKMA_HIT_FLINCH || c.anim_id == PKMA_FAINT_KO || c.hit_flash_rem > 0.01f) {
+            c.eye_row = 3;
+        } else if (c.anim_id == PKMA_ATK_PHYS || c.anim_id == PKMA_ATK_SPEC || c.anim_id == PKMA_APPEAR) {
+            c.eye_row = 1;
+        } else if (c.blink_dur > 0.0f) {
+            c.eye_row = 2;
         } else {
-            memcpy(char_world_mats[bi], L, 16 * sizeof(float));
+            c.eye_row = 0;
         }
-        mat4_mul(&g_state.enemy_gpu_bone_mats[bi * 16], char_world_mats[bi], b.inv_bind_mat);
+
+        if (c.anim_id == PKMA_FAINT_KO && c.anim_time > 1.35f) {
+            float ret = clampf((c.anim_time - 1.35f) / 0.65f, 0.0f, 1.0f);
+            c.summon_scale = fmaxf(0.02f, 1.0f - smoothstepf(0.10f, 1.0f, ret));
+        }
+
+        float char_world_mats[MAX_BONES][16];
+        for (int bi = 0; bi < mdl.num_bones; ++bi) {
+            const BoneInfo& b = mdl.bones[bi];
+            float r_mat[9];
+            quat_to_mat3_col(r_mat, cur_q[bi]);
+            Vec3 sc = cur_s[bi];
+            Vec3 tr = cur_t[bi];
+            if (b.role == ROLE_WAIST) tr.y += breathe;
+
+            float L[16];
+            mat4_identity(L);
+            L[0] = r_mat[0] * sc.x; L[4] = r_mat[3] * sc.y; L[8]  = r_mat[6] * sc.z; L[12] = tr.x;
+            L[1] = r_mat[1] * sc.x; L[5] = r_mat[4] * sc.y; L[9]  = r_mat[7] * sc.z; L[13] = tr.y;
+            L[2] = r_mat[2] * sc.x; L[6] = r_mat[5] * sc.y; L[10] = r_mat[8] * sc.z; L[14] = tr.z;
+
+            if (b.parent >= 0 && b.parent < bi) {
+                mat4_mul(char_world_mats[bi], char_world_mats[b.parent], L);
+            } else {
+                memcpy(char_world_mats[bi], L, 16 * sizeof(float));
+            }
+            mat4_mul(&c.gpu_bone_mats[bi * 16], char_world_mats[bi], b.inv_bind_mat);
+        }
+
+        build_combatant_world_matrix(side, m_world);
+        if (mdl.pkma_mouth_bone >= 0 && mdl.pkma_mouth_bone < mdl.num_bones) {
+            Vec3 cm = mat4_transform_point(char_world_mats[mdl.pkma_mouth_bone], mdl.pkma_mouth_local);
+            c.mouth_world = mat4_transform_point(m_world, cm);
+            Vec3 ch = {char_world_mats[mdl.pkma_mouth_bone][12],
+                       char_world_mats[mdl.pkma_mouth_bone][13],
+                       char_world_mats[mdl.pkma_mouth_bone][14]};
+            c.head_world = mat4_transform_point(m_world, ch);
+        } else {
+            c.mouth_world = mat4_transform_point(m_world, {0.0f, mdl.pkma_height_m * 0.72f, 0.35f});
+            c.head_world  = c.mouth_world;
+        }
+        if (mdl.pkma_hit_bone >= 0 && mdl.pkma_hit_bone < mdl.num_bones) {
+            Vec3 chit = mat4_transform_point(char_world_mats[mdl.pkma_hit_bone], mdl.pkma_hit_local);
+            c.hit_world = mat4_transform_point(m_world, chit);
+        } else {
+            c.hit_world = mat4_transform_point(m_world, {0.0f, mdl.pkma_height_m * 0.52f, 0.0f});
+        }
+        if (mdl.pkma_flame_bone >= 0 && mdl.pkma_flame_bone < mdl.num_bones) {
+            Vec3 tf = {char_world_mats[mdl.pkma_flame_bone][12],
+                       char_world_mats[mdl.pkma_flame_bone][13],
+                       char_world_mats[mdl.pkma_flame_bone][14]};
+            c.tail_tip_world = mat4_transform_point(m_world, tf);
+        }
+        return;
     }
 
-    float m_ew[16];
-    build_enemy_world_matrix(m_ew, cur_p.summon_scale);
-    auto ebone_w = [&](int idx, Vec3 fb) -> Vec3 {
-        if (idx >= 0 && idx < mdl.num_bones) {
-            Vec3 cp = {char_world_mats[idx][12], char_world_mats[idx][13], char_world_mats[idx][14]};
-            return mat4_transform_point(m_ew, cp);
-        }
-        return mat4_transform_point(m_ew, fb);
-    };
+    // Case B: Pikachu (48-Bone Procedural Rig — works on BOTH Player AND Opponent side!)
+    if (side == 0) {
+        float shk = g_state.battle_shake_amp * sinf(g_state.battle_shake_phase * 58.0f);
+        g_state.char_pos   = v3_add(c.pos, v3_add(c.lunge_off, c.knockback_off));
+        g_state.char_pos.y += c.levitate_y + c.levitate_jit.y;
+        g_state.char_pos.x += c.levitate_jit.x + shk * 0.55f;
+        g_state.char_pos.z += c.levitate_jit.z + shk * 0.35f;
+        g_state.char_yaw   = c.yaw;
+        g_state.char_scale = c.scale * c.summon_scale;
+        g_state.char_pitch = c.knockback_pitch;
 
-    g_state.enemy_mouth_world    = ebone_w(mdl.idx_end_head,  {0.0f, 1.28f,  0.84f});
-    g_state.enemy_head_world     = ebone_w(mdl.idx_head,      {0.0f, 1.32f,  0.40f});
-    g_state.enemy_chest_world    = ebone_w(mdl.idx_spine1,    {0.0f, 0.85f,  0.12f});
-    g_state.enemy_tail_tip_world = ebone_w(mdl.idx_tail_tip,  {0.0f, 0.14f, -2.20f});
-    g_state.enemy_lclaw_world    = ebone_w(mdl.idx_lhand_tip, { 0.45f, 0.60f, 0.26f});
-    g_state.enemy_rclaw_world    = ebone_w(mdl.idx_rhand_tip, {-0.45f, 0.60f, 0.26f});
-    g_state.enemy_lwing_world    = ebone_w(mdl.idx_lear_tip,  { 1.15f, 1.00f,-0.32f});
-    g_state.enemy_rwing_world    = ebone_w(mdl.idx_rear_tip,  {-1.15f, 1.00f,-0.32f});
+        c.mouth_world    = mat4_transform_point(m_world, {0.0f, 0.50f, 0.24f});
+        c.hit_world      = mat4_transform_point(m_world, {0.0f, 0.38f, 0.04f});
+        c.head_world     = mat4_transform_point(m_world, {0.0f, 0.56f, 0.08f});
+        c.tail_tip_world = g_state.zone_tail;
+    } else {
+        CharPose cur_p = eval_action_pose(c.anim_id, c.anim_time, false);
+        if (c.anim_blend < 1.0f) {
+            CharPose prv_p = eval_action_pose(c.prev_anim_id, c.prev_anim_time, false);
+            cur_p = blend_char_pose(prv_p, cur_p, smoothstepf(0.0f, 1.0f, c.anim_blend));
+        }
+        c.eye_row = (c.hit_flash_rem > 0.01f) ? EYE_WINCE : ((c.blink_dur > 0.0f) ? EYE_CLOSED : cur_p.eye_tile);
+        float char_world_mats[MAX_BONES][16];
+        for (int bi = 0; bi < mdl.num_bones; ++bi) {
+            const BoneInfo& b = mdl.bones[bi];
+            Vec3 c_rot = {0, 0, 0}, c_off = {0, 0, 0};
+            int ci = (b.chain_idx < 0) ? 0 : ((b.chain_idx > 2) ? 2 : b.chain_idx);
+            switch (b.role) {
+                case ROLE_WAIST:     c_rot = cur_p.waist_rot;  c_off = cur_p.waist_offset; break;
+                case ROLE_HIPS:      c_rot = cur_p.hips_rot;   break;
+                case ROLE_SPINE1:    c_rot = cur_p.spine1_rot; break;
+                case ROLE_SPINE2:    c_rot = cur_p.spine2_rot; break;
+                case ROLE_HEAD:      c_rot = cur_p.head_rot;   break;
+                case ROLE_EAR:       c_rot = (b.side >= 0) ? cur_p.lear_rot[ci] : cur_p.rear_rot[ci]; break;
+                case ROLE_SHOULDER:  c_rot = (b.side >= 0) ? cur_p.lsho_rot     : cur_p.rsho_rot;     break;
+                case ROLE_UPPER_ARM: c_rot = (b.side >= 0) ? cur_p.larm_rot     : cur_p.rarm_rot;     break;
+                case ROLE_FORE_ARM:  c_rot = (b.side >= 0) ? cur_p.lfore_rot    : cur_p.rfore_rot;    break;
+                case ROLE_HAND:      c_rot = (b.side >= 0) ? cur_p.lhand_rot    : cur_p.rhand_rot;    break;
+                case ROLE_THIGH:     c_rot = (b.side >= 0) ? cur_p.lthigh_rot   : cur_p.rthigh_rot;   break;
+                case ROLE_SHIN:      c_rot = (b.side >= 0) ? cur_p.lshin_rot    : cur_p.rshin_rot;    break;
+                case ROLE_FOOT:      c_rot = (b.side >= 0) ? cur_p.lfoot_rot    : cur_p.rfoot_rot;    break;
+                case ROLE_TAIL:      c_rot = cur_p.tail_rot[ci]; break;
+                default: break;
+            }
+            float r_char[9], rw0_t[9], tmp3[9], r_loc_delta[9], r_bind_loc[9], r_final_loc[9];
+            euler_yxz_to_mat3_col(r_char, c_rot);
+            mat3_transpose(rw0_t, b.world_rot);
+            mat3_mul(tmp3, rw0_t, r_char);
+            mat3_mul(r_loc_delta, tmp3, b.world_rot);
+            quat_to_mat3_col(r_bind_loc, b.local_quat);
+            mat3_mul(r_final_loc, r_bind_loc, r_loc_delta);
+
+            Vec3 t_loc = b.local_pos;
+            if (b.parent >= 0 && (fabsf(c_off.x) > 1e-6f || fabsf(c_off.y) > 1e-6f || fabsf(c_off.z) > 1e-6f)) {
+                float prw_t[9];
+                mat3_transpose(prw_t, mdl.bones[b.parent].world_rot);
+                t_loc = v3_add(t_loc, mat3_mul_vec(prw_t, c_off));
+            }
+            float L[16];
+            mat4_identity(L);
+            L[0] = r_final_loc[0]; L[4] = r_final_loc[3]; L[8]  = r_final_loc[6]; L[12] = t_loc.x;
+            L[1] = r_final_loc[1]; L[5] = r_final_loc[4]; L[9]  = r_final_loc[7]; L[13] = t_loc.y;
+            L[2] = r_final_loc[2]; L[6] = r_final_loc[5]; L[10] = r_final_loc[8]; L[14] = t_loc.z;
+            if (b.parent >= 0 && b.parent < bi) mat4_mul(char_world_mats[bi], char_world_mats[b.parent], L);
+            else memcpy(char_world_mats[bi], L, 16 * sizeof(float));
+            mat4_mul(&c.gpu_bone_mats[bi * 16], char_world_mats[bi], b.inv_bind_mat);
+        }
+        c.mouth_world = mat4_transform_point(m_world, {0.0f, 0.50f, 0.24f});
+        c.hit_world   = mat4_transform_point(m_world, {0.0f, 0.38f, 0.04f});
+        c.head_world  = mat4_transform_point(m_world, {0.0f, 0.56f, 0.08f});
+    }
+}
+
+static void configure_combatant_species_locked(int side, int species, bool shiny, bool mono_phone) {
+    species = (species % NUM_BATTLE_SPECIES + NUM_BATTLE_SPECIES) % NUM_BATTLE_SPECIES;
+    AppState::BattleCombatant& c = g_state.combatants[side];
+    const SpeciesMeta& sm = kSpeciesTable[species];
+
+    c.species        = species;
+    c.is_shiny       = shiny;
+    c.max_hp         = sm.base_hp * (shiny && side == 1 ? 1.15f : 1.0f);
+    c.hp             = c.max_hp;
+    c.hp_vis         = c.max_hp;
+    c.status         = BSTATUS_NONE;
+    for (int k = 0; k < 4; ++k) c.moves[k] = sm.default_moves[k];
+
+    c.home_pos       = (side == 0) ? g_state.battle_pika_home : g_state.battle_enemy_home;
+    c.pos            = c.home_pos;
+    c.lunge_off      = {0, 0, 0};
+    c.knockback_off  = {0, 0, 0};
+    c.knockback_vel  = {0, 0, 0};
+    c.knockback_pitch= 0.0f;
+    c.levitate_y     = 0.0f;
+    c.levitate_jit   = {0, 0, 0};
+    c.scale          = compute_combatant_normalized_scale(side, species, mono_phone);
+    c.summon_scale   = 1.0f;
+    c.hit_flash_rem  = 0.0f;
+    c.aura_rim_str   = 0.0f;
+
+    Vec3 to_opp = v3_sub((side == 0) ? g_state.battle_enemy_home : g_state.battle_pika_home, c.home_pos);
+    c.yaw = atan2f(to_opp.x, to_opp.z);
+
+    for (int b = 0; b < MAX_BONES; ++b) mat4_identity(&c.gpu_bone_mats[b * 16]);
+    play_combatant_anim_locked(side, (species == BSPEC_PIKACHU) ? 19 : PKMA_APPEAR);
+}
+
+static bool g_battle_roster_inited = false;
+
+static void set_battle_species_locked(int side, int species_or_cycle) {
+    if (side < 0 || side > 1) return;
+    if (!g_battle_roster_inited) {
+        g_battle_roster_inited = true;
+        g_state.combatants[0].species = BSPEC_PIKACHU;
+        g_state.combatants[1].species = BSPEC_CHARIZARD;
+    }
+    int cur = g_state.combatants[side].species;
+    int next_sp = (species_or_cycle < 0) ? ((cur + 1) % NUM_BATTLE_SPECIES)
+                                         : (species_or_cycle % NUM_BATTLE_SPECIES);
+    bool mono = (!g_state.has_6dof_pose && !g_state.spatial_pet_mode);
+    bool keep_shiny = (side == 1) ? g_state.combatants[1].is_shiny : (g_state.current_form == 2);
+    configure_combatant_species_locked(side, next_sp, keep_shiny, mono);
+
+    if (g_state.battle_active) {
+        g_state.battle_phase            = BPHASE_INTRO;
+        g_state.battle_timer            = 0.45f;
+        g_state.battle_queued_move      = -1;
+        g_state.battle_voice_fire_delay = 0.0f;
+        g_state.leaf_inst_count         = 0;
+        g_state.draco_rift_scale        = 0.0f;
+        for (int a = 0; a < 5; ++a) g_state.thunder_arcs[a].active = false;
+        g_state.combatants[1 - side].lunge_off     = {0, 0, 0};
+        g_state.combatants[1 - side].levitate_y    = 0.0f;
+        g_state.combatants[1 - side].summon_scale  = 1.0f;
+        play_combatant_anim_locked(1 - side, (g_state.combatants[1 - side].species == BSPEC_PIKACHU) ? 0 : PKMA_IDLE);
+        g_state.pending_event_type = 7;
+        g_state.pending_event_arg  = 6;
+        set_banner_locked(56 + next_sp, 2.6f);
+    }
 }
 
 static void start_pokemon_battle_locked(Vec3 head_p, Vec3 gaze_fwd, bool shiny_rematch, bool mono_phone = false) {
-    Vec3 h_fwd = {gaze_fwd.x, 0.0f, gaze_fwd.z};
-    float hl = v3_len(h_fwd);
-    h_fwd = (hl > 0.05f) ? v3_scale(h_fwd, 1.0f / hl) : Vec3{0.0f, 0.0f, -1.0f};
+    Vec3 h_fwd = mono_phone ? Vec3{0.0f, 0.0f, -1.0f} : extract_stable_horiz_fwd(g_state.head_pose.m, gaze_fwd);
     Vec3 h_right = v3_norm(v3_cross(h_fwd, {0.0f, 1.0f, 0.0f}));
 
-    // Cleanly reset any pet/perch/prop states so Pikachu enters heroic battle mode!
-    g_state.auto_cycle          = false;
-    g_state.berry_active        = false;
-    g_state.berry_in_hand_idx   = -1;
-    g_state.fetch_state         = FETCH_NONE;
-    g_state.pokeball_active     = false;
-    g_state.eball_active        = false;
-    g_state.shockwave_prog      = -1.0f;
-    g_state.vel_yaw             = 0.0f;
-    g_state.perch_hand_idx      = -1;
-    g_state.jump_to_hand        = false;
-    g_state.side_cuddle_active  = false;
-    g_state.side_cuddle_blend   = 0.0f;
-    g_state.touch_lock_kind     = TSESS_NONE;
-    g_state.aff_mode            = AFF_NONE;
-    g_state.aff_blend           = 0.0f;
-    g_state.dog_trick_kind      = DTRICK_NONE;
-    g_state.dog_trick_blend     = 0.0f;
-    g_state.dog_come_sit_pending= false;
-    g_state.spatial_ui_expanded = false;
-    if (g_state.current_form == 3) g_state.current_form = 0; // Ensure Pikachu fights!
-
-    g_state.battle_active           = true;
-    g_state.battle_phase            = BPHASE_INTRO;
-    g_state.battle_timer            = 0.0f;
-    g_state.battle_turn_num         = 1;
-    g_state.battle_queued_move      = -1;
-    g_state.battle_voice_fire_delay = 0.0f;
-    g_state.battle_hit_applied      = false;
-    g_state.battle_hovered_card     = -1;
-    g_state.enemy_is_shiny          = shiny_rematch;
-
-    g_state.pika_max_hp  = g_feel.battle_pika_max_hp;
-    g_state.pika_hp      = g_state.pika_max_hp;
-    g_state.pika_hp_vis  = g_state.pika_max_hp;
-    g_state.enemy_max_hp = shiny_rematch ? g_feel.battle_shiny_charizard_max_hp : g_feel.battle_charizard_max_hp;
-    g_state.enemy_hp     = g_state.enemy_max_hp;
-    g_state.enemy_hp_vis = g_state.enemy_max_hp;
+    g_state.auto_cycle           = false;
+    g_state.berry_active         = false;
+    g_state.berry_in_hand_idx    = -1;
+    g_state.fetch_state          = FETCH_NONE;
+    g_state.pokeball_active      = false;
+    g_state.eball_active         = false;
+    g_state.shockwave_prog       = -1.0f;
+    g_state.vel_yaw              = 0.0f;
+    g_state.perch_hand_idx       = -1;
+    g_state.jump_to_hand         = false;
+    g_state.side_cuddle_active   = false;
+    g_state.side_cuddle_blend    = 0.0f;
+    g_state.touch_lock_kind      = TSESS_NONE;
+    g_state.aff_mode             = AFF_NONE;
+    g_state.aff_blend            = 0.0f;
+    g_state.dog_trick_kind       = DTRICK_NONE;
+    g_state.dog_trick_blend      = 0.0f;
+    g_state.dog_come_sit_pending = false;
+    g_state.spatial_ui_expanded  = false;
+    if (g_state.current_form == 3) g_state.current_form = 0;
 
     if (mono_phone) {
         g_state.battle_fwd        = {0.0f, 0.0f, -1.0f};
         g_state.battle_right      = {1.0f, 0.0f,  0.0f};
-        g_state.battle_ground_y   = -0.32f;
-        g_state.battle_pika_home  = {-0.14f, -0.32f, -1.25f};
-        g_state.battle_enemy_home = { 0.14f, -0.30f, -2.35f};
-        g_state.char_scale        = 0.38f;
-        g_state.enemy_scale       = 0.34f;
+        g_state.battle_ground_y   = -0.34f;
+        g_state.battle_pika_home  = {-0.18f, -0.34f, -1.28f};
+        g_state.battle_enemy_home = { 0.18f, -0.32f, -2.38f};
     } else {
         g_state.battle_fwd        = h_fwd;
         g_state.battle_right      = h_right;
         g_state.battle_ground_y   = head_p.y - 0.72f;
-        g_state.battle_pika_home  = v3_add(head_p, v3_add(v3_scale(h_fwd, 1.15f),
-                                           v3_add(v3_scale(h_right, -0.28f), {0.0f, -0.72f, 0.0f})));
-        g_state.battle_enemy_home = v3_add(head_p, v3_add(v3_scale(h_fwd, 2.15f),
-                                           v3_add(v3_scale(h_right,  0.32f), {0.0f, -0.72f, 0.0f})));
-        g_state.char_scale        = 0.46f;
-        g_state.enemy_scale       = 0.48f; // ~82cm tall Boss Charizard with 1.18m wingspan!
+        g_state.battle_pika_home  = v3_add(head_p, v3_add(v3_scale(h_fwd, 1.18f),
+                                           v3_add(v3_scale(h_right, -0.30f), {0.0f, -0.72f, 0.0f})));
+        g_state.battle_enemy_home = v3_add(head_p, v3_add(v3_scale(h_fwd, 2.22f),
+                                           v3_add(v3_scale(h_right,  0.34f), {0.0f, -0.72f, 0.0f})));
     }
 
-    g_state.char_pos   = g_state.battle_pika_home;
-    g_state.char_pitch = 0.0f;
-    g_state.enemy_pos  = g_state.battle_enemy_home;
+    if (!g_battle_roster_inited) {
+        g_battle_roster_inited = true;
+        g_state.combatants[0].species = BSPEC_PIKACHU;
+        g_state.combatants[1].species = BSPEC_CHARIZARD;
+    }
+    int p_spec = g_state.combatants[0].species;
+    int e_spec = g_state.combatants[1].species;
 
-    Vec3 p_to_e = v3_sub(g_state.battle_enemy_home, g_state.battle_pika_home);
-    g_state.char_yaw  = atan2f(p_to_e.x, p_to_e.z);
-    g_state.enemy_yaw = atan2f(-p_to_e.x, -p_to_e.z);
+    g_state.battle_active           = true;
+    g_state.battle_phase            = BPHASE_INTRO;
+    g_state.battle_timer            = 0.0f;
+    g_state.battle_sim_time         = 0.0f;
+    g_state.battle_turn_num         = 1;
+    g_state.battle_queued_move      = -1;
+    g_state.battle_voice_fire_delay = 0.0f;
+    g_state.battle_hit_applied      = false;
+    g_state.battle_stage2_fired     = false;
+    g_state.battle_hovered_card     = -1;
+    g_state.battle_hitstop_rem      = 0.0f;
+    g_state.battle_impact_frames    = 0;
+    g_state.battle_shake_amp        = 0.0f;
+    g_state.battle_dyn_light_str    = 0.0f;
+    g_state.leaf_inst_count         = 0;
+    g_state.draco_rift_scale        = 0.0f;
+    g_state.enemy_is_shiny          = shiny_rematch;
+
+    configure_combatant_species_locked(0, p_spec, (g_state.current_form == 2), mono_phone);
+    configure_combatant_species_locked(1, e_spec, shiny_rematch, mono_phone);
 
     g_state.battle_ui_fwd    = h_fwd;
     g_state.battle_ui_up     = {0.0f, 1.0f, 0.0f};
@@ -6996,15 +8538,15 @@ static void start_pokemon_battle_locked(Vec3 head_p, Vec3 gaze_fwd, bool shiny_r
     g_state.battle_ui_center = v3_add(head_p, v3_scale(h_fwd, g_feel.battle_ui_dist_m));
 
     for (int i = 0; i < MAX_BATTLE_VFX; ++i) g_state.battle_vfx[i].active = false;
+    for (int i = 0; i < MAX_DECALS; ++i)     g_state.battle_decals[i].active = false;
+    for (int i = 0; i < 5; ++i)              g_state.thunder_arcs[i].active = false;
 
-    play_anim_locked(19); // Fierce electric battle ready stomp!
-    play_enemy_anim_locked(EANIM_INTRO_ROAR);
     set_banner_locked(36, 3.6f);
-    g_state.pending_event_type = 9; // Deep Charizard Boss Roar!
+    g_state.pending_event_type = 9;
     g_state.pending_event_arg  = 0;
 }
 
-static void stop_pokemon_battle_locked(Vec3 head_p, Vec3 gaze_fwd) {
+static void stop_pokemon_battle_locked(Vec3 head_p, Vec3 /*gaze_fwd*/) {
     if (!g_state.battle_active) return;
     g_state.battle_active           = false;
     g_state.battle_phase            = BPHASE_NONE;
@@ -7014,15 +8556,23 @@ static void stop_pokemon_battle_locked(Vec3 head_p, Vec3 gaze_fwd) {
     g_state.eball_active            = false;
     g_state.shockwave_prog          = -1.0f;
     g_state.vel_yaw                 = 0.0f;
+    g_state.char_pitch              = 0.0f;
+    g_state.battle_hitstop_rem      = 0.0f;
+    g_state.battle_impact_frames    = 0;
+    g_state.battle_shake_amp        = 0.0f;
+    g_state.battle_dyn_light_str    = 0.0f;
+    g_state.leaf_inst_count         = 0;
     for (int i = 0; i < MAX_BATTLE_VFX; ++i) g_state.battle_vfx[i].active = false;
+    for (int i = 0; i < MAX_DECALS; ++i)     g_state.battle_decals[i].active = false;
+    for (int i = 0; i < 5; ++i)              g_state.thunder_arcs[i].active = false;
 
     if (g_state.spatial_pet_mode) {
         g_state.pet_loco_state = PET_SURFACE_IDLE;
         g_state.cur_platform   = 0;
         if (!g_state.platforms[0].active) {
-            g_state.floor_y = head_p.y - 1.32f;
+            g_state.floor_y = head_p.y - g_feel.default_floor_drop_m;
             g_state.platforms[0].active = true;
-            g_state.platforms[0].center = {head_p.x, g_state.floor_y, head_p.z - 1.0f};
+            g_state.platforms[0].center = {head_p.x, g_state.floor_y, head_p.z - g_feel.default_floor_fwd_m};
         }
         g_state.char_pos   = g_state.platforms[0].center;
         g_state.char_scale = g_state.surface_base_scale;
@@ -7035,149 +8585,262 @@ static void stop_pokemon_battle_locked(Vec3 head_p, Vec3 gaze_fwd) {
     g_state.pending_event_arg  = 1;
 }
 
-static void start_pikachu_battle_move_locked(int move_id) {
-    move_id = (move_id < 0 || move_id > 4) ? 0 : move_id;
-    g_state.battle_phase            = BPHASE_PIKA_ATTACK;
-    g_state.battle_active_move      = move_id;
-    g_state.battle_timer            = 0.0f;
-    g_state.battle_hit_applied      = false;
-    g_state.battle_voice_fire_delay = 0.0f;
-    if (move_id < 4) {
-        g_state.battle_flash_card     = move_id;
-        g_state.battle_card_flash_tmr = 0.55f;
-    }
+static int choose_ai_move_locked(int ai_side, int opp_side) {
+    const AppState::BattleCombatant& ai  = g_state.combatants[ai_side];
+    const AppState::BattleCombatant& opp = g_state.combatants[opp_side];
+    const SpeciesMeta& opp_meta = kSpeciesTable[opp.species];
 
-    switch (move_id) {
-        case BMOVE_THUNDERBOLT:
-            play_anim_locked(5); // 06 十万伏特
-            set_banner_locked(37, 2.8f);
-            g_state.pending_event_type = 6;
-            g_state.pending_event_arg  = 5;
-            break;
-        case BMOVE_QUICK_ATTACK:
-            play_anim_locked(8); // 09 电光一闪
-            set_banner_locked(38, 2.6f);
-            g_state.pending_event_type = 1;
-            g_state.pending_event_arg  = 8;
-            break;
-        case BMOVE_IRON_TAIL:
-            play_anim_locked(6); // 07 铁尾劈击
-            set_banner_locked(39, 2.6f);
-            g_state.pending_event_type = 1;
-            g_state.pending_event_arg  = 6;
-            break;
-        case BMOVE_ELECTRO_BALL:
-            play_anim_locked(7); // 08 高压电球
-            set_banner_locked(40, 2.8f);
-            g_state.pending_event_type = 3;
-            g_state.pending_event_arg  = 7;
-            break;
-        case BMOVE_VOLT_TACKLE:
-        default:
-            play_anim_locked(9); // 10 伏特攻击
-            set_banner_locked(41, 2.9f);
-            g_state.pending_event_type = 6;
-            g_state.pending_event_arg  = 9;
-            break;
+    int best_m = ai.moves[0];
+    float best_score = -1.0f;
+    for (int k = 0; k < 4; ++k) {
+        int mid = ai.moves[k];
+        const MoveMeta& mm = kMoveTable[mid];
+        float eff = compute_type_effectiveness(mm.type, opp_meta.type1, opp_meta.type2);
+        float stab = (mm.type == kSpeciesTable[ai.species].type1 || mm.type == kSpeciesTable[ai.species].type2) ? 1.35f : 1.0f;
+        float jitter = 0.72f + next_rand01_locked() * 0.56f;
+        float sc = mm.power * eff * stab * jitter;
+        if (sc > best_score) {
+            best_score = sc;
+            best_m = mid;
+        }
     }
+    return best_m;
 }
 
-static void start_enemy_battle_move_locked() {
-    g_state.battle_phase       = BPHASE_ENEMY_TURN;
-    g_state.battle_timer       = 0.0f;
-    g_state.battle_hit_applied = false;
-    g_state.battle_vfx_emit_acc= 0.0f;
+static void begin_single_cast_locked(int attacker_side, int move_id) {
+    move_id = (move_id < 0 || move_id >= NUM_UNIFIED_MOVES) ? UMOVE_THUNDERBOLT : move_id;
+    g_state.cur_attacker_side   = attacker_side;
+    g_state.cur_defender_side   = 1 - attacker_side;
+    g_state.cur_cast_move       = move_id;
+    g_state.battle_timer        = 0.0f;
+    g_state.battle_stage2_fired = false;
+    g_state.battle_hit_applied  = false;
+    g_state.battle_vfx_emit_acc = 0.0f;
+    g_state.bolt_regen_timer    = 0.0f;
+    g_state.leaf_inst_count     = 0;
+    g_state.draco_rift_scale    = 0.0f;
+    for (int i = 0; i < 5; ++i) g_state.thunder_arcs[i].active = false;
+    for (int m = 0; m < MAX_METEORS; ++m) g_state.draco_meteors[m] = {};
 
-    // Intelligent Boss Move Rotation (cycles all 4 signature Charizard moves organically!)
-    int em = (g_state.battle_turn_num + ((int)(next_rand01_locked() * 3.0f))) % 4;
-    if (g_state.battle_turn_num == 1) em = EMOVE_FLAMETHROWER; // Iconic opening Flamethrower!
-    else if (g_state.enemy_hp < g_state.enemy_max_hp * 0.42f && next_rand01_locked() < 0.65f) em = EMOVE_FIRE_BLAST;
-    g_state.battle_enemy_move = em;
+    AppState::BattleCombatant& atk = g_state.combatants[attacker_side];
+    AppState::BattleCombatant& def = g_state.combatants[1 - attacker_side];
+    atk.lunge_off    = {0, 0, 0};
+    atk.aura_rim_str = 0.0f;
+    def.levitate_y   = 0.0f;
+    def.levitate_jit = {0, 0, 0};
 
-    switch (em) {
-        case EMOVE_FLAMETHROWER:
-            play_enemy_anim_locked(EANIM_FLAMETHROWER);
-            set_banner_locked(42, 2.8f);
-            g_state.pending_event_type = 9;
-            g_state.pending_event_arg  = 1;
-            break;
-        case EMOVE_FIRE_BLAST:
-            play_enemy_anim_locked(EANIM_FIRE_BLAST);
-            set_banner_locked(43, 2.9f);
-            g_state.pending_event_type = 9;
-            g_state.pending_event_arg  = 1;
-            break;
-        case EMOVE_DRAGON_CLAW:
-            play_enemy_anim_locked(EANIM_DRAGON_CLAW);
-            set_banner_locked(44, 2.7f);
-            g_state.pending_event_type = 9;
+    const MoveMeta& mm = kMoveTable[move_id];
+
+    if (atk.status == BSTATUS_FRZ) {
+        if (mm.type == PTYPE_FIRE || next_rand01_locked() < 0.24f) {
+            atk.status = BSTATUS_NONE;
+            for (int k = 0; k < 18; ++k) {
+                float a = next_rand01_locked() * 2.0f * PI_F;
+                spawn_battle_vfx_ex_locked(4, atk.hit_world, {cosf(a)*0.8f, 0.5f + next_rand01_locked()*0.5f, sinf(a)*0.8f},
+                                           {0.65f, 0.95f, 1.0f}, 0.026f, 0.55f, 3.2f, 0.3f);
+            }
+        } else {
+            g_state.battle_hit_applied = true;
+            g_state.battle_timer = mm.duration_sec - 0.55f;
+            set_banner_locked(62, 2.0f);
+            g_state.pending_event_type = 7;
             g_state.pending_event_arg  = 2;
-            break;
-        case EMOVE_AIR_SLASH:
-        default:
-            play_enemy_anim_locked(EANIM_AIR_SLASH);
-            set_banner_locked(45, 2.7f);
-            g_state.pending_event_type = 9;
-            g_state.pending_event_arg  = 3;
-            break;
+            return;
+        }
     }
+    if (atk.status == BSTATUS_PAR && next_rand01_locked() < 0.25f) {
+        g_state.battle_hit_applied = true;
+        g_state.battle_timer = mm.duration_sec - 0.55f;
+        for (int k = 0; k < 12; ++k) {
+            float a = next_rand01_locked() * 2.0f * PI_F;
+            spawn_battle_vfx_ex_locked(2, atk.hit_world, {cosf(a)*0.6f, 0.4f, sinf(a)*0.6f},
+                                       {1.0f, 0.88f, 0.2f}, 0.022f, 0.45f, 2.5f, 0.4f);
+        }
+        set_banner_locked(63, 2.0f);
+        g_state.pending_event_type = 3;
+        g_state.pending_event_arg  = 102;
+        return;
+    }
+
+    if (atk.species == BSPEC_PIKACHU) {
+        play_combatant_anim_locked(attacker_side, mm.pika_anim);
+    } else {
+        play_combatant_anim_locked(attacker_side, mm.is_physical ? PKMA_ATK_PHYS : PKMA_ATK_SPEC);
+    }
+
+    int banner_id = 37;
+    switch (move_id) {
+        case UMOVE_THUNDERBOLT:  banner_id = 37; break;
+        case UMOVE_FIRE_BLAST:   banner_id = 43; break;
+        case UMOVE_HYDRO_PUMP:   banner_id = 64; break;
+        case UMOVE_LEAF_STORM:   banner_id = 65; break;
+        case UMOVE_DRACO_METEOR: banner_id = 66; break;
+        case UMOVE_PSYCHIC:      banner_id = 67; break;
+        case UMOVE_QUICK_ATTACK: banner_id = 38; break;
+        case UMOVE_IRON_TAIL:    banner_id = 39; break;
+        case UMOVE_FLAMETHROWER: banner_id = 42; break;
+        case UMOVE_DRAGON_CLAW:  banner_id = 44; break;
+        case UMOVE_ICE_BEAM:     banner_id = 61; break;
+        case UMOVE_SLUDGE_BOMB:  banner_id = 61; break;
+        case UMOVE_VOLT_TACKLE:  banner_id = 41; break;
+        default: break;
+    }
+    set_banner_locked(banner_id, 2.6f);
+
+    int audio_arg = mm.sfx_arg & 0x1F;
+    if (atk.species == BSPEC_PIKACHU) audio_arg |= 0x40;
+    g_state.pending_event_type = 10;
+    g_state.pending_event_arg  = audio_arg;
 }
 
-// Handles BOTH Bare-Hand Card Clicks AND Voice Command Next-Turn Scheduling!
-static void queue_or_cast_battle_move_locked(int move_id, bool from_voice) {
+static void launch_turn_round_locked(int player_move_id) {
+    AppState::BattleCombatant& p = g_state.combatants[0];
+    AppState::BattleCombatant& e = g_state.combatants[1];
+
+    int e_move_id = choose_ai_move_locked(1, 0);
+    const MoveMeta& pm = kMoveTable[player_move_id];
+    const MoveMeta& em = kMoveTable[e_move_id];
+
+    float p_spd = kSpeciesTable[p.species].base_speed * (p.status == BSTATUS_PAR ? 0.5f : 1.0f);
+    float e_spd = kSpeciesTable[e.species].base_speed * (e.status == BSTATUS_PAR ? 0.5f : 1.0f);
+
+    bool player_first = true;
+    if (pm.priority != em.priority) {
+        player_first = (pm.priority > em.priority);
+    } else if (fabsf(p_spd - e_spd) > 0.5f) {
+        player_first = (p_spd > e_spd);
+    } else {
+        player_first = (next_rand01_locked() < 0.5f);
+    }
+
+    if (player_first) {
+        g_state.turn_first_actor  = 0; g_state.turn_first_move  = player_move_id;
+        g_state.turn_second_actor = 1; g_state.turn_second_move = e_move_id;
+    } else {
+        g_state.turn_first_actor  = 1; g_state.turn_first_move  = e_move_id;
+        g_state.turn_second_actor = 0; g_state.turn_second_move = player_move_id;
+    }
+
+    g_state.battle_phase            = BPHASE_FIRST_ATTACK;
+    g_state.battle_voice_fire_delay = 0.0f;
+    begin_single_cast_locked(g_state.turn_first_actor, g_state.turn_first_move);
+}
+
+static void apply_move_hit_damage_and_ailment_locked(int atk_side, int def_side, int move_id,
+                                                     float hitstop_sec, int impact_frames, float shake_str) {
+    AppState::BattleCombatant& atk = g_state.combatants[atk_side];
+    AppState::BattleCombatant& def = g_state.combatants[def_side];
+    const SpeciesMeta& atk_sp = kSpeciesTable[atk.species];
+    const SpeciesMeta& def_sp = kSpeciesTable[def.species];
+    const MoveMeta& mm = kMoveTable[move_id];
+
+    if (def.status == BSTATUS_FRZ && mm.type == PTYPE_FIRE) {
+        def.status = BSTATUS_NONE;
+    }
+
+    float eff  = compute_type_effectiveness(mm.type, def_sp.type1, def_sp.type2);
+    float stab = (mm.type == atk_sp.type1 || mm.type == atk_sp.type2) ? 1.5f : 1.0f;
+    bool  crit = (next_rand01_locked() < 0.085f);
+    float brn_mod = (mm.is_physical && atk.status == BSTATUS_BRN) ? 0.5f : 1.0f;
+    float side_scale = (atk_side == 0) ? g_feel.battle_pika_damage_scale : g_feel.battle_enemy_damage_scale;
+    float rand_var = 0.90f + next_rand01_locked() * 0.16f;
+
+    float dmg = mm.power * 0.46f * stab * eff * (crit ? 1.5f : 1.0f) * brn_mod * side_scale * rand_var;
+    if (eff > 0.01f && dmg < 6.0f) dmg = 6.0f;
+    def.hp = fmaxf(0.0f, def.hp - dmg);
+
+    def.hit_flash_rem = 0.15f;
+    Vec3 push_dir = v3_norm(v3_sub(def.home_pos, atk.home_pos));
+    def.knockback_vel   = v3_scale(push_dir, 1.85f);
+    def.knockback_pitch = -0.26f;
+
+    play_combatant_anim_locked(def_side, (def.species == BSPEC_PIKACHU) ? 21 : PKMA_HIT_FLINCH);
+
+    if (def.hp > 0.01f && def.status == BSTATUS_NONE && mm.ailment != BSTATUS_NONE && eff > 0.0f) {
+        bool immune = (mm.ailment == BSTATUS_BRN && (def_sp.type1 == PTYPE_FIRE || def_sp.type2 == PTYPE_FIRE)) ||
+                      (mm.ailment == BSTATUS_FRZ && (def_sp.type1 == PTYPE_ICE  || def_sp.type2 == PTYPE_ICE))  ||
+                      (mm.ailment == BSTATUS_PAR && (def_sp.type1 == PTYPE_ELECTRIC || def_sp.type2 == PTYPE_ELECTRIC)) ||
+                      (mm.ailment == BSTATUS_PSN && (def_sp.type1 == PTYPE_POISON || def_sp.type2 == PTYPE_POISON ||
+                                                     def_sp.type1 == PTYPE_STEEL  || def_sp.type2 == PTYPE_STEEL));
+        if (!immune && next_rand01_locked() < mm.ailment_prob) {
+            def.status = mm.ailment;
+        }
+    }
+
+    g_state.battle_hitstop_rem   = fmaxf(g_state.battle_hitstop_rem, hitstop_sec);
+    g_state.battle_impact_frames = (impact_frames > g_state.battle_impact_frames) ? impact_frames : g_state.battle_impact_frames;
+    g_state.battle_shake_amp     = fmaxf(g_state.battle_shake_amp, shake_str);
+}
+
+static void queue_or_cast_battle_move_locked(int cmd_id, bool from_voice) {
     if (!g_state.battle_active) return;
-    if (move_id == 98) {
-        // Voice "退出对战" / "结束对战" -> return cleanly to companion mode!
+
+    if (cmd_id == 98) {
         Vec3 head_p   = {g_state.head_pose.m[12], g_state.head_pose.m[13], g_state.head_pose.m[14]};
         Vec3 gaze_fwd = v3_norm({-g_state.head_pose.m[8], -g_state.head_pose.m[9], -g_state.head_pose.m[10]});
         stop_pokemon_battle_locked(head_p, gaze_fwd);
         return;
     }
-    if (move_id == 97) {
-        // Voice "皮卡丘加油" -> Pikachu cheers back enthusiastically without overwriting queued move!
+    if (cmd_id == 97) {
         g_state.pending_event_type = 1;
         g_state.pending_event_arg  = 100;
-        for (int k = 0; k < 5; ++k) {
-            float a = next_rand01_locked() * 2.0f * PI_F;
-            spawn_particle_locked(1, v3_add(g_state.zone_head_crown, {0, 0.03f, 0}),
-                                  {cosf(a) * 0.10f, 0.14f, sinf(a) * 0.10f}, 0.014f, 1.0f);
-        }
         return;
     }
-    if (move_id == 99) {
-        // Voice "再来一局" / "复活" during Victory or Defeat!
+    if (cmd_id == 99) {
         if (g_state.battle_phase == BPHASE_VICTORY || g_state.battle_phase == BPHASE_DEFEAT) {
             Vec3 head_p   = {g_state.head_pose.m[12], g_state.head_pose.m[13], g_state.head_pose.m[14]};
             Vec3 gaze_fwd = v3_norm({-g_state.head_pose.m[8], -g_state.head_pose.m[9], -g_state.head_pose.m[10]});
-            bool next_shiny = (g_state.battle_phase == BPHASE_VICTORY) ? (!g_state.enemy_is_shiny) : g_state.enemy_is_shiny;
-            start_pokemon_battle_locked(head_p, gaze_fwd, next_shiny, false);
+            bool next_shiny = (g_state.battle_phase == BPHASE_VICTORY) ? (!g_state.combatants[1].is_shiny) : g_state.combatants[1].is_shiny;
+            start_pokemon_battle_locked(head_p, gaze_fwd, next_shiny, (!g_state.has_6dof_pose && !g_state.spatial_pet_mode));
         }
         return;
     }
-    if (move_id < 0 || move_id > 4) return;
+    if (cmd_id >= 200 && cmd_id < 200 + NUM_BATTLE_SPECIES) {
+        set_battle_species_locked(0, cmd_id - 200);
+        return;
+    }
+    if (cmd_id >= 210 && cmd_id < 210 + NUM_BATTLE_SPECIES) {
+        set_battle_species_locked(1, cmd_id - 210);
+        return;
+    }
 
+    int move_id = -1;
+    int flash_slot = -1;
+    if (cmd_id >= 0 && cmd_id < 4) {
+        flash_slot = cmd_id;
+        move_id    = g_state.combatants[0].moves[cmd_id];
+    } else if (cmd_id >= 100 && cmd_id < 100 + NUM_UNIFIED_MOVES) {
+        move_id = cmd_id - 100;
+        for (int s = 0; s < 4; ++s) {
+            if (g_state.combatants[0].moves[s] == move_id) { flash_slot = s; break; }
+        }
+    } else if (cmd_id == 4) {
+        move_id = UMOVE_VOLT_TACKLE;
+    }
+    if (move_id < 0 || move_id >= NUM_UNIFIED_MOVES) return;
+
+    int encoded_queue = 100 + move_id;
     if (g_state.battle_phase == BPHASE_PLAYER_TURN && g_state.battle_voice_fire_delay <= 0.0f) {
+        if (flash_slot >= 0) {
+            g_state.battle_flash_card     = flash_slot;
+            g_state.battle_card_flash_tmr = 0.55f;
+        }
         if (from_voice) {
-            // Brief 0.35s gold confirmation flash on HUD -> automatically executes move!
-            g_state.battle_queued_move      = move_id;
-            g_state.battle_voice_fire_delay = 0.35f;
-            if (move_id < 4) {
-                g_state.battle_flash_card     = move_id;
-                g_state.battle_card_flash_tmr = 0.55f;
-            }
-            g_state.pending_event_type = 7;
-            g_state.pending_event_arg  = 7;
+            g_state.battle_queued_move      = encoded_queue;
+            g_state.battle_voice_fire_delay = 0.32f;
+            g_state.pending_event_type      = 7;
+            g_state.pending_event_arg       = 7;
         } else {
             g_state.battle_queued_move = -1;
-            start_pikachu_battle_move_locked(move_id);
+            launch_turn_round_locked(move_id);
         }
     } else if (from_voice && (g_state.battle_phase == BPHASE_INTRO ||
-               g_state.battle_phase == BPHASE_PIKA_ATTACK ||
-               g_state.battle_phase == BPHASE_ENEMY_TURN)) {
-        // Spoken mid-turn via Voice -> Lock into `battle_queued_move` for Pikachu's VERY NEXT TURN!
-        g_state.battle_queued_move = move_id;
-        if (move_id < 4) {
-            g_state.battle_flash_card     = move_id;
+               g_state.battle_phase == BPHASE_FIRST_ATTACK ||
+               g_state.battle_phase == BPHASE_SECOND_ATTACK ||
+               g_state.battle_phase == BPHASE_TURN_END)) {
+        g_state.battle_queued_move = encoded_queue;
+        if (flash_slot >= 0) {
+            g_state.battle_flash_card     = flash_slot;
             g_state.battle_card_flash_tmr = 0.65f;
         }
         if (g_state.pending_event_type == 0) {
@@ -7194,41 +8857,437 @@ static Vec3 battle_ui_offset_world(float rx, float uy, float fz) {
                   v3_scale(g_state.battle_ui_fwd, fz))));
 }
 
-// 0..3 = Upper-Arc 2x2 Move Deck (Golden Rule: Strictly in Upper FOV, Zero Hand-Raise Pass-Through & Zero Bottom Clip!),
-// 4 = Rematch Pill, 5 = Exit Battle Pill
 static Vec3 get_battle_card_world_pos(int card_id) {
     if (card_id >= 0 && card_id < 4) {
         float rx = (card_id % 2 == 0) ? -0.090f : 0.090f;
-        float uy = (card_id < 2)      ?  0.056f : 0.014f;
+        float uy = (card_id < 2)      ?  0.052f : 0.010f;
         return battle_ui_offset_world(rx, uy, 0.0f);
     }
-    if (card_id == 4) { // 🔄 再战一场
+    if (card_id == 4) {
         return battle_ui_offset_world(-0.088f, 0.036f, 0.0f);
     }
-    // 5 = 🏳️ 退出对战 (tucked cleanly at upper-right corner during battle, or right-upper on result screen)
+    if (card_id == 6) {
+        return battle_ui_offset_world(-0.104f, 0.090f, 0.0f);
+    }
+    if (card_id == 7) {
+        return battle_ui_offset_world( 0.044f, 0.090f, 0.0f);
+    }
     if (g_state.battle_phase == BPHASE_VICTORY || g_state.battle_phase == BPHASE_DEFEAT) {
         return battle_ui_offset_world(0.088f, 0.036f, 0.0f);
     }
-    return battle_ui_offset_world(0.186f, 0.082f, 0.0f);
+    return battle_ui_offset_world(0.184f, 0.090f, 0.0f);
+}
+
+static void step_active_cast_locked(float sim_dt) {
+    int   atk_s = g_state.cur_attacker_side;
+    int   def_s = g_state.cur_defender_side;
+    int   mv    = g_state.cur_cast_move;
+    float t     = g_state.battle_timer;
+
+    AppState::BattleCombatant& atk = g_state.combatants[atk_s];
+    AppState::BattleCombatant& def = g_state.combatants[def_s];
+
+    Vec3 atk_mouth  = atk.mouth_world;
+    Vec3 atk_ground = atk.ground_world;
+    Vec3 def_hit    = def.hit_world;
+    Vec3 def_ground = def.ground_world;
+    Vec3 beam_vec   = v3_sub(def_hit, atk_mouth);
+    float beam_len  = fmaxf(0.25f, v3_len(beam_vec));
+    Vec3 beam_dir   = v3_scale(beam_vec, 1.0f / beam_len);
+    Vec3 flat_dir   = v3_norm({def.home_pos.x - atk.home_pos.x, 0.0f, def.home_pos.z - atk.home_pos.z});
+    Vec3 flat_side  = {-flat_dir.z, 0.0f, flat_dir.x};
+
+    g_state.battle_dyn_light_str = 0.0f;
+
+    switch (mv) {
+        case UMOVE_FIRE_BLAST: {
+            Vec3 burst_pt = v3_sub(def_hit, v3_scale(flat_dir, beam_len * 0.36f));
+            if (t < 0.35f) {
+                float u = t / 0.35f;
+                Vec3 fb = v3_lerp(atk_mouth, burst_pt, smoothstepf(0.15f, 1.0f, u));
+                g_state.battle_dyn_light_pos = fb;
+                g_state.battle_dyn_light_col = {1.0f, 0.48f, 0.08f};
+                g_state.battle_dyn_light_str = 1.15f;
+            } else if (t < 0.95f) {
+                float u = (t - 0.35f) / 0.60f;
+                Vec3 wall_p = v3_lerp(burst_pt, def_hit, u);
+                float flk = 1.25f + 0.45f * sinf(t * 78.0f);
+                g_state.battle_dyn_light_pos = wall_p;
+                g_state.battle_dyn_light_col = {1.0f, 0.36f, 0.05f};
+                g_state.battle_dyn_light_str = flk;
+                if (next_rand01_locked() < sim_dt * 45.0f) {
+                    spawn_battle_vfx_ex_locked(0, wall_p,
+                        {(next_rand01_locked()-0.5f)*0.8f, 0.35f + next_rand01_locked()*0.5f, (next_rand01_locked()-0.5f)*0.8f},
+                        {1.0f, 0.65f, 0.12f}, 0.018f, 0.42f, 2.4f, 0.45f);
+                }
+            } else {
+                if (!g_state.battle_hit_applied) {
+                    g_state.battle_hit_applied = true;
+                    apply_move_hit_damage_and_ailment_locked(atk_s, def_s, mv, 0.100f, 2, 0.036f);
+                    float yaw_dai = atan2f(flat_dir.x, flat_dir.z);
+                    spawn_ground_decal_locked(10, def_ground, 0.38f, yaw_dai, 3.0f);
+                    for (int i = 0; i < 150; ++i) {
+                        float a = next_rand01_locked() * 2.0f * PI_F;
+                        float spd = 0.45f + next_rand01_locked() * 1.95f;
+                        Vec3 vel = {cosf(a) * spd, 0.55f + next_rand01_locked() * 1.65f, sinf(a) * spd};
+                        spawn_battle_vfx_ex_locked(0, def_hit, vel, {1.0f, 0.55f + next_rand01_locked()*0.4f, 0.10f},
+                                                   0.011f + next_rand01_locked()*0.012f, 0.65f + next_rand01_locked()*0.55f,
+                                                   4.8f, 0.52f);
+                    }
+                }
+                float fade = 1.0f - clampf((t - 0.95f) / 0.55f, 0.0f, 1.0f);
+                g_state.battle_dyn_light_pos = def_hit;
+                g_state.battle_dyn_light_col = {1.0f, 0.42f, 0.08f};
+                g_state.battle_dyn_light_str = fade * 1.4f;
+            }
+            break;
+        }
+
+        case UMOVE_HYDRO_PUMP: {
+            if (t < 0.30f) {
+                atk.aura_rim_col = {0.20f, 0.86f, 1.00f};
+                atk.aura_rim_str = sinf((t / 0.30f) * PI_F) * 0.95f;
+                if (next_rand01_locked() < sim_dt * 65.0f) {
+                    float a = next_rand01_locked() * 2.0f * PI_F;
+                    Vec3 off = {cosf(a) * 0.18f, sinf(a) * 0.18f, 0.0f};
+                    spawn_battle_vfx_ex_locked(1, v3_add(atk_mouth, off), v3_scale(off, -4.2f),
+                                               {0.45f, 0.94f, 1.0f}, 0.014f, 0.22f, 0.0f, 0.0f);
+                }
+            } else if (t < 1.10f) {
+                atk.aura_rim_str = 0.35f;
+                float u = clampf((t - 0.30f) / 0.16f, 0.0f, 1.0f);
+                Vec3 tip = v3_lerp(atk_mouth, def_hit, u);
+                g_state.battle_dyn_light_pos = tip;
+                g_state.battle_dyn_light_col = {0.22f, 0.88f, 1.00f};
+                g_state.battle_dyn_light_str = 1.20f;
+                if (u >= 0.98f && next_rand01_locked() < sim_dt * 60.0f) {
+                    float a = next_rand01_locked() * 2.0f * PI_F;
+                    spawn_battle_vfx_ex_locked(1, def_hit, {cosf(a)*1.1f, 0.4f + next_rand01_locked()*0.9f, sinf(a)*1.1f},
+                                               {0.55f, 0.95f, 1.0f}, 0.014f, 0.45f, 4.5f, 0.35f);
+                }
+            } else {
+                atk.aura_rim_str = 0.0f;
+                if (!g_state.battle_hit_applied) {
+                    g_state.battle_hit_applied = true;
+                    apply_move_hit_damage_and_ailment_locked(atk_s, def_s, mv, 0.090f, 0, 0.030f);
+                    spawn_ground_decal_locked(11, def_ground, 0.40f, 0.0f, 3.0f);
+                    for (int i = 0; i < 160; ++i) {
+                        float a = next_rand01_locked() * 2.0f * PI_F;
+                        float spd = 0.40f + next_rand01_locked() * 1.85f;
+                        Vec3 vel = {cosf(a) * spd, 0.65f + next_rand01_locked() * 1.75f, sinf(a) * spd};
+                        spawn_battle_vfx_ex_locked(1, def_hit, vel, {0.42f, 0.92f, 1.0f},
+                                                   0.010f + next_rand01_locked()*0.011f, 0.65f + next_rand01_locked()*0.50f,
+                                                   5.2f, 0.32f);
+                    }
+                }
+            }
+            break;
+        }
+
+        case UMOVE_THUNDERBOLT: {
+            if (t < 0.35f) {
+                float flk = 0.65f + 0.55f * fabsf(sinf(t * 68.0f));
+                atk.aura_rim_col = {1.00f, 0.86f, 0.18f};
+                atk.aura_rim_str = flk * 1.35f;
+                if (!g_state.battle_stage2_fired) {
+                    g_state.battle_stage2_fired = true;
+                    for (int i = 0; i < 30; ++i) {
+                        float a = next_rand01_locked() * 2.0f * PI_F;
+                        float el = (next_rand01_locked() - 0.3f) * 1.4f;
+                        Vec3 off = {cosf(a) * cosf(el) * 0.28f, sinf(el) * 0.28f, sinf(a) * cosf(el) * 0.28f};
+                        spawn_battle_vfx_ex_locked(2, v3_add(atk.hit_world, off), v3_scale(off, -3.1f),
+                                                   {1.0f, 0.92f, 0.28f}, 0.015f, 0.32f, 0.0f, 0.0f);
+                    }
+                }
+            } else if (t < 1.10f) {
+                atk.aura_rim_col = {1.00f, 0.90f, 0.24f};
+                atk.aura_rim_str = 0.85f + 0.40f * sinf(t * 85.0f);
+                g_state.bolt_regen_timer -= sim_dt;
+                if (g_state.bolt_regen_timer <= 0.0f) {
+                    g_state.bolt_regen_timer = 0.030f;
+                    Vec3 orig = (atk.species == BSPEC_PIKACHU) ? atk.head_world : atk_mouth;
+                    refresh_thunderbolt_arcs_locked(orig, def_hit);
+                }
+                g_state.battle_dyn_light_pos = def_hit;
+                g_state.battle_dyn_light_col = {1.0f, 0.90f, 0.28f};
+                g_state.battle_dyn_light_str = 1.55f * (0.7f + 0.3f * sinf(t * 95.0f));
+            } else {
+                atk.aura_rim_str = 0.0f;
+                for (int i = 0; i < 5; ++i) g_state.thunder_arcs[i].active = false;
+                if (!g_state.battle_hit_applied) {
+                    g_state.battle_hit_applied = true;
+                    apply_move_hit_damage_and_ailment_locked(atk_s, def_s, mv, 0.095f, 1, 0.034f);
+                    spawn_ground_decal_locked(12, def_ground, 0.38f, next_rand01_locked() * 6.28f, 3.0f);
+                    for (int i = 0; i < 100; ++i) {
+                        float a = next_rand01_locked() * 2.0f * PI_F;
+                        float spd = 0.55f + next_rand01_locked() * 2.10f;
+                        spawn_battle_vfx_ex_locked(2, def_hit,
+                            {cosf(a)*spd, 0.50f + next_rand01_locked()*1.65f, sinf(a)*spd},
+                            {1.0f, 0.92f, 0.25f}, 0.011f + next_rand01_locked()*0.010f,
+                            0.55f + next_rand01_locked()*0.45f, 5.4f, 0.66f);
+                    }
+                }
+            }
+            break;
+        }
+
+        case UMOVE_LEAF_STORM: {
+            if (t < 0.35f) {
+                atk.aura_rim_col = {0.22f, 0.96f, 0.48f};
+                atk.aura_rim_str = sinf((t / 0.35f) * PI_F) * 0.95f;
+                g_state.leaf_inst_count = 0;
+            } else if (t < 1.15f) {
+                float u = (t - 0.35f) / 0.80f;
+                Vec3 storm_orig = v3_lerp(atk_ground, def_ground, smoothstepf(0.0f, 0.88f, u));
+                g_state.leaf_inst_count = MAX_LEAF_INST;
+
+                for (int i = 0; i < MAX_LEAF_INST; ++i) {
+                    float fi = (float)i / (float)MAX_LEAF_INST;
+                    float h_frac = fmodf(fi * 3.7f + u * 1.4f, 1.0f);
+                    float rad = (0.13f + 0.31f * h_frac) * smoothstepf(0.0f, 0.15f, u);
+                    float ang = fi * 42.0f + t * 16.5f + h_frac * 5.2f;
+                    Vec3 lp = {
+                        storm_orig.x + cosf(ang) * rad,
+                        storm_orig.y + 0.05f + h_frac * 0.72f,
+                        storm_orig.z + sinf(ang) * rad
+                    };
+                    Vec3 tang = v3_norm({-sinf(ang), 0.28f, cosf(ang)});
+                    Vec3 out_r = {cosf(ang), 0.0f, sinf(ang)};
+                    Vec3 norm_v = v3_norm(v3_cross(out_r, tang));
+                    Vec3 side_v = v3_cross(tang, norm_v);
+                    float lsc = 0.038f + 0.016f * (i % 3) * 0.5f;
+                    float* m = &g_state.leaf_inst_mats[i * 16];
+                    m[0] = side_v.x * lsc; m[4] = tang.x * lsc * 1.5f; m[8]  = norm_v.x * lsc; m[12] = lp.x;
+                    m[1] = side_v.y * lsc; m[5] = tang.y * lsc * 1.5f; m[9]  = norm_v.y * lsc; m[13] = lp.y;
+                    m[2] = side_v.z * lsc; m[6] = tang.z * lsc * 1.5f; m[10] = norm_v.z * lsc; m[14] = lp.z;
+                    m[3] = 0.0f;           m[7] = 0.0f;                m[11] = 0.0f;           m[15] = 1.0f;
+                }
+                g_state.battle_dyn_light_pos = v3_add(storm_orig, {0.0f, 0.35f, 0.0f});
+                g_state.battle_dyn_light_col = {0.25f, 0.98f, 0.48f};
+                g_state.battle_dyn_light_str = 1.15f;
+            } else {
+                atk.aura_rim_str = 0.0f;
+                if (!g_state.battle_hit_applied) {
+                    g_state.battle_hit_applied = true;
+                    apply_move_hit_damage_and_ailment_locked(atk_s, def_s, mv, 0.085f, 0, 0.028f);
+                    spawn_ground_decal_locked(13, def_ground, 0.42f, 0.0f, 3.0f);
+                }
+                float st = (t - 1.15f) / 0.50f;
+                g_state.leaf_inst_count = MAX_LEAF_INST;
+                for (int i = 0; i < MAX_LEAF_INST; ++i) {
+                    float fi = (float)i / (float)MAX_LEAF_INST;
+                    float ang = fi * 38.0f + sinf(st * 5.0f + fi * 12.0f) * 0.45f;
+                    float rad = 0.22f + st * (0.45f + 0.35f * sinf(fi * 19.0f));
+                    float y_h = fmaxf(0.02f, (0.15f + 0.65f * fmodf(fi * 5.3f, 1.0f)) - st * 0.42f + 0.05f * sinf(t * 9.0f + i));
+                    Vec3 lp = {def_ground.x + cosf(ang) * rad, def_ground.y + y_h, def_ground.z + sinf(ang) * rad};
+                    float spin = t * 8.0f + i * 1.3f;
+                    float lsc = 0.038f * (1.0f - 0.55f * clampf(st, 0.0f, 1.0f));
+                    float cs = cosf(spin) * lsc, ss = sinf(spin) * lsc;
+                    float* m = &g_state.leaf_inst_mats[i * 16];
+                    mat4_identity(m);
+                    m[0] = cs; m[4] = -ss * 1.4f; m[8]  = 0.0f;  m[12] = lp.x;
+                    m[1] = ss; m[5] =  cs * 1.4f; m[9]  = 0.0f;  m[13] = lp.y;
+                    m[2] = 0.0f; m[6] = 0.0f;     m[10] = lsc;   m[14] = lp.z;
+                }
+            }
+            break;
+        }
+
+        case UMOVE_DRACO_METEOR: {
+            Vec3 rift_center = v3_add(def_ground, v3_add(v3_scale(flat_dir, -0.30f), {0.0f, 1.38f, 0.0f}));
+            g_state.draco_rift_pos = rift_center;
+            if (t < 0.45f) {
+                float u = t / 0.45f;
+                g_state.draco_rift_scale = smoothstepf(0.45f, 1.0f, u) * 0.62f;
+                atk.aura_rim_col = {0.88f, 0.16f, 0.92f};
+                atk.aura_rim_str = sinf(u * PI_F) * 1.2f;
+            } else {
+                atk.aura_rim_str = 0.0f;
+                float fade_rift = 1.0f - smoothstepf(1.45f, 1.90f, t);
+                g_state.draco_rift_scale = 0.62f * fade_rift;
+
+                for (int m = 0; m < MAX_METEORS; ++m) {
+                    float spawn_t = 0.45f + m * 0.090f;
+                    DracoMeteorUnit& mu = g_state.draco_meteors[m];
+                    if (t >= spawn_t && !mu.spawned) {
+                        mu.spawned = true;
+                        float a = m * 2.39996f;
+                        float r = (m == 0) ? 0.0f : (0.10f + (m / 8.0f) * 0.24f);
+                        mu.start_p  = v3_add(rift_center, {cosf(a) * 0.22f, -0.04f, sinf(a) * 0.22f});
+                        mu.target_p = {def_ground.x + cosf(a) * r, def_ground.y + 0.02f, def_ground.z + sinf(a) * r};
+                        mu.cur_p    = mu.start_p;
+                    }
+                    if (mu.spawned && !mu.impacted) {
+                        mu.prog = clampf((t - spawn_t) / 0.34f, 0.0f, 1.0f);
+                        mu.cur_p = v3_lerp(mu.start_p, mu.target_p, mu.prog);
+                        if (mu.prog >= 1.0f) {
+                            mu.impacted = true;
+                            g_state.battle_shake_amp = fmaxf(g_state.battle_shake_amp, 0.024f);
+                            spawn_ground_decal_locked(14, mu.target_p, 0.16f + (m == 0 ? 0.06f : 0.0f), m * 1.1f, 3.0f);
+                            for (int k = 0; k < 14; ++k) {
+                                float ka = next_rand01_locked() * 2.0f * PI_F;
+                                float sp = 0.45f + next_rand01_locked() * 1.35f;
+                                spawn_battle_vfx_ex_locked(3, mu.target_p,
+                                    {cosf(ka)*sp, 0.55f + next_rand01_locked()*1.15f, sinf(ka)*sp},
+                                    {1.0f, 0.38f, 0.08f}, 0.016f, 0.52f, 5.2f, 0.42f);
+                            }
+                            if (m == 3 && !g_state.battle_hit_applied) {
+                                g_state.battle_hit_applied = true;
+                                apply_move_hit_damage_and_ailment_locked(atk_s, def_s, mv, 0.090f, 1, 0.036f);
+                            }
+                        }
+                    }
+                }
+                g_state.battle_dyn_light_pos = v3_add(def_ground, {0.0f, 0.35f, 0.0f});
+                g_state.battle_dyn_light_col = {1.0f, 0.32f, 0.18f};
+                g_state.battle_dyn_light_str = fade_rift * 1.30f;
+            }
+            break;
+        }
+
+        case UMOVE_PSYCHIC: {
+            if (t < 0.35f) {
+                atk.aura_rim_col = {1.00f, 0.22f, 0.88f};
+                atk.aura_rim_str = sinf((t / 0.35f) * PI_F) * 1.45f;
+            } else if (t < 1.15f) {
+                float u = (t - 0.35f) / 0.80f;
+                atk.aura_rim_col = {1.00f, 0.22f, 0.88f};
+                atk.aura_rim_str = 0.85f;
+                def.aura_rim_col = {0.96f, 0.28f, 1.00f};
+                def.aura_rim_str = 1.20f;
+                def.levitate_y   = smoothstepf(0.0f, 0.28f, u) * 0.28f;
+                def.levitate_jit = {sinf(t * 54.0f) * 0.016f, cosf(t * 47.0f) * 0.012f, sinf(t * 61.0f) * 0.016f};
+                g_state.battle_dyn_light_pos = def.hit_world;
+                g_state.battle_dyn_light_col = {0.98f, 0.28f, 0.96f};
+                g_state.battle_dyn_light_str = 1.25f;
+            } else {
+                atk.aura_rim_str = 0.0f;
+                def.aura_rim_str = 0.0f;
+                def.levitate_jit = {0, 0, 0};
+                float st = clampf((t - 1.15f) / 0.14f, 0.0f, 1.0f);
+                def.levitate_y = 0.28f * (1.0f - st * st);
+                if (!g_state.battle_hit_applied && st >= 0.65f) {
+                    g_state.battle_hit_applied = true;
+                    def.levitate_y = 0.0f;
+                    apply_move_hit_damage_and_ailment_locked(atk_s, def_s, mv, 0.100f, 2, 0.038f);
+                    for (int k = 0; k < 42; ++k) {
+                        float a = next_rand01_locked() * 2.0f * PI_F;
+                        float spd = 0.85f + next_rand01_locked() * 1.75f;
+                        spawn_battle_vfx_ex_locked(6, def_ground, {cosf(a)*spd, 0.18f + next_rand01_locked()*0.5f, sinf(a)*spd},
+                                                   {1.0f, 0.35f, 0.95f}, 0.022f, 0.45f, 1.2f, 0.0f);
+                    }
+                }
+            }
+            break;
+        }
+
+        case UMOVE_QUICK_ATTACK:
+        case UMOVE_IRON_TAIL:
+        case UMOVE_DRAGON_CLAW:
+        case UMOVE_VOLT_TACKLE: {
+            Vec3 lunge_goal = v3_scale(flat_dir, beam_len * 0.72f);
+            if (t < 0.72f) {
+                float u = t / 0.72f;
+                float zig = (mv == UMOVE_QUICK_ATTACK) ? (sinf(u * PI_F * 3.0f) * 0.24f * sinf(u * PI_F)) : 0.0f;
+                float hop = (mv == UMOVE_IRON_TAIL) ? (sinf(u * PI_F) * 0.34f) : 0.0f;
+                atk.lunge_off = v3_add(v3_scale(lunge_goal, smoothstepf(0.0f, 1.0f, u)),
+                                       v3_add(v3_scale(flat_side, zig), {0.0f, hop, 0.0f}));
+                if (mv == UMOVE_VOLT_TACKLE) {
+                    atk.aura_rim_col = {1.0f, 0.88f, 0.20f};
+                    atk.aura_rim_str = 1.4f;
+                }
+                if (next_rand01_locked() < sim_dt * 42.0f) {
+                    Vec3 ccol = (mv == UMOVE_DRAGON_CLAW) ? Vec3{0.15f, 1.0f, 0.62f}
+                              : ((mv == UMOVE_VOLT_TACKLE) ? Vec3{1.0f, 0.88f, 0.2f} : Vec3{0.92f, 0.96f, 1.0f});
+                    spawn_battle_vfx_ex_locked(6, atk.hit_world, v3_scale(flat_dir, -0.4f), ccol, 0.036f, 0.30f);
+                }
+            } else {
+                atk.aura_rim_str = 0.0f;
+                if (!g_state.battle_hit_applied) {
+                    g_state.battle_hit_applied = true;
+                    apply_move_hit_damage_and_ailment_locked(atk_s, def_s, mv, 0.090f, (mv == UMOVE_VOLT_TACKLE ? 1 : 0), 0.032f);
+                    Vec3 bcol = (mv == UMOVE_DRAGON_CLAW) ? Vec3{0.12f, 1.0f, 0.58f} : Vec3{1.0f, 0.94f, 0.55f};
+                    for (int k = 0; k < 36; ++k) {
+                        float a = next_rand01_locked() * 2.0f * PI_F;
+                        spawn_battle_vfx_ex_locked(2, def_hit, {cosf(a)*1.3f, 0.4f + next_rand01_locked()*1.1f, sinf(a)*1.3f},
+                                                   bcol, 0.020f, 0.48f, 4.2f, 0.4f);
+                    }
+                }
+                float ru = clampf((t - 0.78f) / 0.65f, 0.0f, 1.0f);
+                atk.lunge_off = v3_scale(lunge_goal, 1.0f - smoothstepf(0.0f, 1.0f, ru));
+                atk.lunge_off.y += sinf(ru * PI_F) * 0.20f;
+            }
+            break;
+        }
+
+        case UMOVE_FLAMETHROWER:
+        case UMOVE_ICE_BEAM:
+        case UMOVE_SLUDGE_BOMB:
+        default: {
+            Vec3 pcol = (mv == UMOVE_ICE_BEAM) ? Vec3{0.48f, 0.94f, 1.0f}
+                      : ((mv == UMOVE_SLUDGE_BOMB) ? Vec3{0.72f, 0.22f, 1.0f} : Vec3{1.0f, 0.45f, 0.08f});
+            if (t > 0.28f && t < 1.15f) {
+                g_state.battle_vfx_emit_acc += sim_dt * 52.0f;
+                while (g_state.battle_vfx_emit_acc >= 1.0f) {
+                    g_state.battle_vfx_emit_acc -= 1.0f;
+                    Vec3 jit = {(next_rand01_locked()-0.5f)*0.18f, (next_rand01_locked()-0.5f)*0.16f, (next_rand01_locked()-0.5f)*0.18f};
+                    Vec3 vel = v3_add(v3_scale(beam_dir, 2.95f), jit);
+                    if (mv == UMOVE_SLUDGE_BOMB) vel.y += 0.65f;
+                    spawn_battle_vfx_ex_locked((mv == UMOVE_ICE_BEAM ? 4 : (mv == UMOVE_SLUDGE_BOMB ? 5 : 0)),
+                                               atk_mouth, vel, pcol, 0.032f, 0.48f,
+                                               (mv == UMOVE_SLUDGE_BOMB ? 2.8f : 0.0f), 0.3f);
+                }
+                g_state.battle_dyn_light_pos = v3_lerp(atk_mouth, def_hit, clampf((t - 0.28f) / 0.5f, 0.0f, 1.0f));
+                g_state.battle_dyn_light_col = pcol;
+                g_state.battle_dyn_light_str = 1.05f;
+            }
+            if (!g_state.battle_hit_applied && t >= 0.92f) {
+                g_state.battle_hit_applied = true;
+                apply_move_hit_damage_and_ailment_locked(atk_s, def_s, mv, 0.085f, 0, 0.026f);
+                for (int k = 0; k < 35; ++k) {
+                    float a = next_rand01_locked() * 2.0f * PI_F;
+                    spawn_battle_vfx_ex_locked((mv == UMOVE_ICE_BEAM ? 4 : 0), def_hit,
+                        {cosf(a)*1.1f, 0.4f + next_rand01_locked()*0.9f, sinf(a)*1.1f},
+                        pcol, 0.020f, 0.52f, 4.0f, 0.35f);
+                }
+            }
+            break;
+        }
+    }
 }
 
 static void step_pokemon_battle_locked(float dt, bool is_mono_phone, Vec3 head_p, Vec3 gaze_fwd, Vec3 head_up) {
-    g_state.battle_timer += dt;
     if (g_state.battle_card_flash_tmr > 0.0f) {
         g_state.battle_card_flash_tmr = fmaxf(0.0f, g_state.battle_card_flash_tmr - dt);
     }
+    if (g_state.battle_impact_frames > 0) {
+        g_state.battle_impact_frames--;
+    }
 
-    // Silky-smooth Pokémon HP Gauge drain interpolation!
-    g_state.pika_hp_vis  += (g_state.pika_hp  - g_state.pika_hp_vis)  * fminf(1.0f, dt * 5.2f);
-    g_state.enemy_hp_vis += (g_state.enemy_hp - g_state.enemy_hp_vis) * fminf(1.0f, dt * 5.2f);
+    float sim_dt = dt;
+    if (g_state.battle_hitstop_rem > 0.0f) {
+        g_state.battle_hitstop_rem = fmaxf(0.0f, g_state.battle_hitstop_rem - dt);
+        sim_dt = 0.0f;
+    } else if ((g_state.battle_phase == BPHASE_VICTORY || g_state.battle_phase == BPHASE_DEFEAT) &&
+               g_state.battle_timer < 1.05f) {
+        sim_dt = dt * 0.30f;
+    }
 
-    // Keep 3D Battle Move Deck comfortably reachable at 0.50m, freezing rock-steady when a hand aims/approaches!
+    g_state.battle_sim_time    += sim_dt;
+    g_state.battle_shake_phase += dt;
+    g_state.battle_shake_amp   *= powf(0.0008f, dt);
+
+    for (int s = 0; s < 2; ++s) {
+        AppState::BattleCombatant& cb = g_state.combatants[s];
+        cb.hp_vis += (cb.hp - cb.hp_vis) * fminf(1.0f, dt * 5.6f);
+    }
+
     if (!is_mono_phone) {
         bool hand_near_deck = false;
         for (int hh = 0; hh < 2; ++hh) {
             const HandData& hd = g_state.hands[hh];
             if (!hd.tracked || hd.in_rest_zone) continue;
-            if (v3_dist(hd.index_tip, g_state.battle_ui_center) < 0.24f || g_state.battle_hovered_card >= 0) {
+            if (v3_dist(hd.index_tip, g_state.battle_ui_center) < 0.25f || g_state.battle_hovered_card >= 0) {
                 hand_near_deck = true;
             }
         }
@@ -7242,387 +9301,189 @@ static void step_pokemon_battle_locked(float dt, bool is_mono_phone, Vec3 head_p
                                            fminf(1.0f, dt * (hand_near_deck ? 1.2f : 11.0f)));
     }
 
-    Vec3 p_home = g_state.battle_pika_home;
-    Vec3 e_home = g_state.battle_enemy_home;
-    Vec3 p_to_e = v3_sub(e_home, p_home);
-    Vec3 battle_dir = v3_norm({p_to_e.x, 0.0f, p_to_e.z});
-    Vec3 battle_side = {-battle_dir.z, 0.0f, battle_dir.x};
+    g_state.battle_timer += sim_dt;
+    AppState::BattleCombatant& p0 = g_state.combatants[0];
+    AppState::BattleCombatant& p1 = g_state.combatants[1];
+    Vec3 p_to_e = v3_sub(p1.home_pos, p0.home_pos);
     float base_p_yaw = atan2f(p_to_e.x, p_to_e.z);
     float base_e_yaw = atan2f(-p_to_e.x, -p_to_e.z);
 
     if (g_state.battle_phase == BPHASE_INTRO) {
-        g_state.char_pos  = v3_lerp(g_state.char_pos,  p_home, fminf(1.0f, dt * 10.0f));
-        g_state.enemy_pos = v3_lerp(g_state.enemy_pos, e_home, fminf(1.0f, dt * 10.0f));
-        g_state.char_yaw  = base_p_yaw;
-        g_state.enemy_yaw = base_e_yaw;
-        if (g_state.battle_timer >= 2.35f) {
+        p0.pos = v3_lerp(p0.pos, p0.home_pos, fminf(1.0f, sim_dt * 10.0f));
+        p1.pos = v3_lerp(p1.pos, p1.home_pos, fminf(1.0f, sim_dt * 10.0f));
+        p0.yaw = base_p_yaw;
+        p1.yaw = base_e_yaw;
+        if (g_state.battle_timer >= 2.15f) {
             g_state.battle_phase = BPHASE_PLAYER_TURN;
             g_state.battle_timer = 0.0f;
-            play_anim_locked(0);
-            play_enemy_anim_locked(EANIM_IDLE_BREATHE);
+            play_combatant_anim_locked(0, (p0.species == BSPEC_PIKACHU) ? 0 : PKMA_IDLE);
+            play_combatant_anim_locked(1, (p1.species == BSPEC_PIKACHU) ? 0 : PKMA_IDLE);
             if (g_state.battle_queued_move >= 0) {
-                g_state.battle_voice_fire_delay = 0.42f;
+                g_state.battle_voice_fire_delay = 0.35f;
             }
         }
     } else if (g_state.battle_phase == BPHASE_PLAYER_TURN) {
-        g_state.char_pos  = v3_lerp(g_state.char_pos,  p_home, fminf(1.0f, dt * 10.0f));
-        g_state.enemy_pos = v3_lerp(g_state.enemy_pos, e_home, fminf(1.0f, dt * 10.0f));
-        g_state.char_yaw  = base_p_yaw;
-        g_state.enemy_yaw = base_e_yaw;
+        p0.pos = v3_lerp(p0.pos, p0.home_pos, fminf(1.0f, sim_dt * 10.0f));
+        p1.pos = v3_lerp(p1.pos, p1.home_pos, fminf(1.0f, sim_dt * 10.0f));
+        p0.yaw = base_p_yaw;
+        p1.yaw = base_e_yaw;
 
-        // If a Voice Command queued a move ("皮卡丘，使用十万伏特！"), fire it automatically on this turn!
         if (g_state.battle_queued_move >= 0) {
-            if (g_state.battle_voice_fire_delay <= 0.0f) {
-                g_state.battle_voice_fire_delay = 0.42f;
-            }
+            if (g_state.battle_voice_fire_delay <= 0.0f) g_state.battle_voice_fire_delay = 0.35f;
             g_state.battle_voice_fire_delay -= dt;
             if (g_state.battle_voice_fire_delay <= 0.0f) {
-                int mv = g_state.battle_queued_move;
+                int enc = g_state.battle_queued_move;
                 g_state.battle_queued_move = -1;
-                start_pikachu_battle_move_locked(mv);
+                int mid = (enc >= 100) ? (enc - 100) : p0.moves[enc & 3];
+                launch_turn_round_locked(mid);
             }
         }
-    } else if (g_state.battle_phase == BPHASE_PIKA_ATTACK) {
-        float t  = g_state.battle_timer;
-        int   mv = g_state.battle_active_move;
-        Vec3  hit_pt = g_state.enemy_chest_world;
-
-        if (mv == BMOVE_THUNDERBOLT) {
-            // ⚡ 十万伏特: Ranged sky-thunder + multi-arc lightning beam into Charizard!
-            g_state.char_pos = p_home;
-            g_state.char_yaw = base_p_yaw;
-            if (t > 0.68f && t < 1.85f) {
-                if (next_rand01_locked() < dt * 36.0f) {
-                    Vec3 orig = (next_rand01_locked() < 0.5f) ? g_state.zone_lcheek : g_state.zone_rcheek;
-                    Vec3 dst  = v3_add(hit_pt, {(next_rand01_locked()-0.5f)*0.24f, (next_rand01_locked()-0.5f)*0.28f, (next_rand01_locked()-0.5f)*0.24f});
-                    spawn_lightning_bolt_locked(orig, dst, 0.065f, 0.16f);
-                    // Sky thunderbolt crashing down onto Charizard!
-                    Vec3 sky = v3_add(g_state.enemy_head_world, {(next_rand01_locked()-0.5f)*0.20f, 1.35f, (next_rand01_locked()-0.5f)*0.20f});
-                    spawn_lightning_bolt_locked(sky, dst, 0.085f, 0.18f);
-                }
-            }
-            if (!g_state.battle_hit_applied && t >= 0.92f) {
-                g_state.battle_hit_applied = true;
-                float dmg = (92.0f + next_rand01_locked() * 16.0f) * g_feel.battle_pika_damage_scale; // 2x Super Effective!
-                g_state.enemy_hp = fmaxf(0.0f, g_state.enemy_hp - dmg);
-                g_state.enemy_hit_flash = 1.0f;
-                play_enemy_anim_locked(EANIM_HIT_FLINCH);
-                for (int k = 0; k < 14; ++k) {
-                    float a = next_rand01_locked() * 2.0f * PI_F;
-                    spawn_battle_vfx_locked(5, hit_pt, {cosf(a)*0.85f, 0.35f + next_rand01_locked()*0.65f, sinf(a)*0.85f}, 0.042f, 0.65f);
-                }
-            }
-        } else if (mv == BMOVE_QUICK_ATTACK) {
-            // 💨 电光一闪: High-speed Z-shaped white-gold dash across the arena!
-            Vec3 melee_pt = v3_sub(e_home, v3_scale(battle_dir, 0.34f));
-            if (t < 0.88f) {
-                float u = t / 0.88f;
-                float zig = sinf(u * PI_F * 3.0f) * 0.28f * sinf(u * PI_F);
-                g_state.char_pos = v3_add(v3_lerp(p_home, melee_pt, smoothstepf(0.0f, 1.0f, u)),
-                                          v3_scale(battle_side, zig));
-                if (next_rand01_locked() < dt * 42.0f) {
-                    spawn_battle_vfx_locked(4, v3_add(g_state.char_pos, {0, 0.10f, 0}),
-                                            v3_scale(battle_dir, -0.35f), 0.055f, 0.34f);
-                }
-            } else if (t < 1.20f) {
-                g_state.char_pos = melee_pt;
-            } else {
-                float u = clampf((t - 1.20f) / 0.72f, 0.0f, 1.0f);
-                Vec3 p = v3_lerp(melee_pt, p_home, smoothstepf(0.0f, 1.0f, u));
-                p.y += sinf(u * PI_F) * 0.28f;
-                g_state.char_pos = p;
-            }
-            if (!g_state.battle_hit_applied && t >= 0.88f) {
-                g_state.battle_hit_applied = true;
-                float dmg = (58.0f + next_rand01_locked() * 12.0f) * g_feel.battle_pika_damage_scale;
-                g_state.enemy_hp = fmaxf(0.0f, g_state.enemy_hp - dmg);
-                g_state.enemy_hit_flash = 0.95f;
-                play_enemy_anim_locked(EANIM_HIT_FLINCH);
-                g_state.pending_event_type = 9;
-                g_state.pending_event_arg  = 4;
-                for (int k = 0; k < 12; ++k) {
-                    float a = next_rand01_locked() * 2.0f * PI_F;
-                    spawn_battle_vfx_locked(4, hit_pt, {cosf(a)*0.95f, 0.30f + next_rand01_locked()*0.55f, sinf(a)*0.95f}, 0.045f, 0.52f);
-                }
-            }
-        } else if (mv == BMOVE_IRON_TAIL) {
-            // 🗡️ 铁尾: Sprint forward -> high somersault metallic silver tail slam!
-            Vec3 melee_pt = v3_sub(e_home, v3_scale(battle_dir, 0.36f));
-            if (t < 0.72f) {
-                float u = smoothstepf(0.0f, 1.0f, t / 0.72f);
-                g_state.char_pos = v3_lerp(p_home, melee_pt, u);
-            } else if (t < 1.38f) {
-                float u = (t - 0.72f) / 0.66f;
-                g_state.char_pos = v3_add(melee_pt, {0.0f, sinf(u * PI_F) * 0.42f, 0.0f});
-            } else {
-                float u = clampf((t - 1.38f) / 0.72f, 0.0f, 1.0f);
-                Vec3 p = v3_lerp(melee_pt, p_home, smoothstepf(0.0f, 1.0f, u));
-                p.y += sinf(u * PI_F) * 0.22f;
-                g_state.char_pos = p;
-            }
-            if (!g_state.battle_hit_applied && t >= 1.05f) {
-                g_state.battle_hit_applied = true;
-                float dmg = (74.0f + next_rand01_locked() * 14.0f) * g_feel.battle_pika_damage_scale;
-                g_state.enemy_hp = fmaxf(0.0f, g_state.enemy_hp - dmg);
-                g_state.enemy_hit_flash = 1.0f;
-                play_enemy_anim_locked(EANIM_HIT_FLINCH);
-                g_state.pending_event_type = 9;
-                g_state.pending_event_arg  = 4;
-                for (int k = 0; k < 14; ++k) {
-                    float a = next_rand01_locked() * 2.0f * PI_F;
-                    spawn_battle_vfx_locked(4, hit_pt, {cosf(a)*1.05f, 0.25f + next_rand01_locked()*0.65f, sinf(a)*1.05f}, 0.048f, 0.58f);
-                }
-            }
-        } else if (mv == BMOVE_ELECTRO_BALL) {
-            // 🌐 电球: Condense pulsing plasma orb -> launch straight into Charizard!
-            g_state.char_pos = p_home;
-            g_state.eball_active = true;
-            if (t < 0.95f) {
-                float u = t / 0.95f;
-                g_state.eball_pos    = v3_add(g_state.paws_midpoint, v3_scale(battle_dir, 0.08f));
-                g_state.eball_radius = 0.018f + 0.072f * u;
-            } else if (t < 1.52f) {
-                float u = (t - 0.95f) / 0.57f;
-                Vec3 p = v3_lerp(v3_add(g_state.paws_midpoint, v3_scale(battle_dir, 0.08f)), hit_pt, u);
-                p.y += sinf(u * PI_F) * 0.24f;
-                g_state.eball_pos    = p;
-                g_state.eball_radius = 0.092f;
-                if (next_rand01_locked() < dt * 30.0f) {
-                    spawn_lightning_bolt_locked(p, v3_add(p, {(next_rand01_locked()-0.5f)*0.22f, (next_rand01_locked()-0.5f)*0.22f, (next_rand01_locked()-0.5f)*0.22f}), 0.03f, 0.14f);
-                }
-            } else {
-                g_state.eball_active = false;
-            }
-            if (!g_state.battle_hit_applied && t >= 1.50f) {
-                g_state.battle_hit_applied = true;
-                float dmg = (86.0f + next_rand01_locked() * 14.0f) * g_feel.battle_pika_damage_scale; // 2x Super Effective!
-                g_state.enemy_hp = fmaxf(0.0f, g_state.enemy_hp - dmg);
-                g_state.enemy_hit_flash = 1.0f;
-                play_enemy_anim_locked(EANIM_HIT_FLINCH);
-                g_state.pending_event_type = 9;
-                g_state.pending_event_arg  = 4;
-                for (int k = 0; k < 16; ++k) {
-                    float a = next_rand01_locked() * 2.0f * PI_F;
-                    spawn_battle_vfx_locked(5, hit_pt, {cosf(a)*1.1f, 0.35f + next_rand01_locked()*0.70f, sinf(a)*1.1f}, 0.048f, 0.68f);
-                }
-            }
-        } else {
-            // 💥 伏特攻击 (Voice Ultimate!): Full-body golden thunder charge right into Charizard!
-            Vec3 melee_pt = v3_sub(e_home, v3_scale(battle_dir, 0.30f));
-            if (t < 1.05f) {
-                float u = smoothstepf(0.0f, 1.0f, t / 1.05f);
-                g_state.char_pos = v3_lerp(p_home, melee_pt, u);
-                if (next_rand01_locked() < dt * 36.0f) {
-                    spawn_lightning_bolt_locked(g_state.zone_belly,
-                        v3_add(g_state.zone_belly, {(next_rand01_locked()-0.5f)*0.36f, (next_rand01_locked()-0.2f)*0.32f, (next_rand01_locked()-0.5f)*0.36f}),
-                        0.045f, 0.16f);
-                }
-            } else {
-                float u = clampf((t - 1.05f) / 0.85f, 0.0f, 1.0f);
-                Vec3 p = v3_lerp(melee_pt, p_home, smoothstepf(0.0f, 1.0f, u));
-                p.y += sinf(u * PI_F) * 0.34f;
-                g_state.char_pos = p;
-            }
-            if (!g_state.battle_hit_applied && t >= 1.02f) {
-                g_state.battle_hit_applied = true;
-                float dmg = (116.0f + next_rand01_locked() * 16.0f) * g_feel.battle_pika_damage_scale;
-                g_state.enemy_hp = fmaxf(0.0f, g_state.enemy_hp - dmg);
-                g_state.enemy_hit_flash = 1.2f;
-                play_enemy_anim_locked(EANIM_HIT_FLINCH);
-                for (int k = 0; k < 18; ++k) {
-                    float a = next_rand01_locked() * 2.0f * PI_F;
-                    spawn_battle_vfx_locked(5, hit_pt, {cosf(a)*1.25f, 0.40f + next_rand01_locked()*0.80f, sinf(a)*1.25f}, 0.052f, 0.72f);
-                }
-            }
+    } else if (g_state.battle_phase == BPHASE_FIRST_ATTACK || g_state.battle_phase == BPHASE_SECOND_ATTACK) {
+        if (sim_dt > 0.0f) {
+            step_active_cast_locked(sim_dt);
         }
+        float cast_dur = kMoveTable[g_state.cur_cast_move].duration_sec;
+        if (g_state.battle_timer >= cast_dur) {
+            p0.lunge_off = {0, 0, 0}; p1.lunge_off = {0, 0, 0};
+            p0.levitate_y = 0.0f;     p1.levitate_y = 0.0f;
+            p0.aura_rim_str = 0.0f;   p1.aura_rim_str = 0.0f;
+            g_state.leaf_inst_count  = 0;
+            g_state.draco_rift_scale = 0.0f;
+            g_state.battle_dyn_light_str = 0.0f;
+            for (int i = 0; i < 5; ++i) g_state.thunder_arcs[i].active = false;
 
-        if (t >= 2.35f) {
-            g_state.char_pos     = p_home;
-            g_state.eball_active = false;
-            play_anim_locked(0);
-            if (g_state.enemy_hp <= 0.01f) {
-                g_state.battle_phase = BPHASE_VICTORY;
-                g_state.battle_timer = 0.0f;
+            if (p1.hp <= 0.01f) {
+                g_state.battle_phase       = BPHASE_VICTORY;
+                g_state.battle_timer       = 0.0f;
                 g_state.battle_queued_move = -1;
-                play_enemy_anim_locked(EANIM_FAINT_KO);
-                play_anim_locked(2); // Pikachu Happy Victory Jump!
+                play_combatant_anim_locked(1, (p1.species == BSPEC_PIKACHU) ? 21 : PKMA_FAINT_KO);
+                play_combatant_anim_locked(0, (p0.species == BSPEC_PIKACHU) ? 2  : PKMA_HAPPY_WIN);
                 set_banner_locked(46, 5.5f);
                 g_state.pending_event_type = 5;
                 g_state.pending_event_arg  = 17;
-            } else {
-                start_enemy_battle_move_locked();
-            }
-        }
-    } else if (g_state.battle_phase == BPHASE_ENEMY_TURN) {
-        float t  = g_state.battle_timer;
-        int   em = g_state.battle_enemy_move;
-        Vec3  pika_chest = v3_add(p_home, {0.0f, 0.16f, 0.0f});
-
-        if (em == EMOVE_FLAMETHROWER) {
-            // 🔥 喷射火焰: Dense roaring 3D stream of fireballs from Charizard's mouth -> Pikachu!
-            if (t > 0.45f && t < 1.85f) {
-                g_state.battle_vfx_emit_acc += dt * 44.0f;
-                while (g_state.battle_vfx_emit_acc >= 1.0f) {
-                    g_state.battle_vfx_emit_acc -= 1.0f;
-                    Vec3 mouth = g_state.enemy_mouth_world;
-                    Vec3 dir = v3_norm(v3_sub(pika_chest, mouth));
-                    Vec3 jitter = {(next_rand01_locked()-0.5f)*0.22f, (next_rand01_locked()-0.5f)*0.18f, (next_rand01_locked()-0.5f)*0.22f};
-                    float spd = 2.65f + next_rand01_locked() * 0.55f;
-                    spawn_battle_vfx_locked(0, mouth, v3_add(v3_scale(dir, spd), jitter), 0.036f, 0.58f);
-                }
-            }
-            if (!g_state.battle_hit_applied && t >= 1.10f) {
-                g_state.battle_hit_applied = true;
-                float dmg = (34.0f + next_rand01_locked() * 10.0f) * g_feel.battle_enemy_damage_scale;
-                g_state.pika_hp = fmaxf(0.0f, g_state.pika_hp - dmg);
-                play_anim_locked(21); // Pikachu hit flinch!
-                g_state.pending_event_type = 1;
-                g_state.pending_event_arg  = 12;
-            }
-        } else if (em == EMOVE_FIRE_BLAST) {
-            // 🔥 大字爆炎: Launch solar core -> explodes into a giant 3D glowing 「大」 Kanji in front of Pikachu!
-            Vec3 dai_center = v3_add(pika_chest, v3_add(v3_scale(battle_dir, 0.24f), {0.0f, 0.16f, 0.0f}));
-            if (t > 0.55f && t < 0.98f) {
-                if (next_rand01_locked() < dt * 32.0f) {
-                    float u = (t - 0.55f) / 0.43f;
-                    Vec3 p = v3_lerp(g_state.enemy_mouth_world, dai_center, u);
-                    spawn_battle_vfx_locked(0, p, {(next_rand01_locked()-0.5f)*0.15f, 0.10f, (next_rand01_locked()-0.5f)*0.15f}, 0.055f, 0.28f);
-                }
-            }
-            if (!g_state.battle_hit_applied && t >= 0.98f) {
-                g_state.battle_hit_applied = true;
-                // Spawn the iconic 19-orb 3D 「大」 (Dai) Fire Formation!
-                // Stroke 1: Horizontal bar 「一」 (-0.27m .. +0.27m at y = +0.08m)
-                for (int i = -3; i <= 3; ++i) {
-                    Vec3 pt = v3_add(dai_center, v3_add(v3_scale(battle_side, i * 0.088f), {0.0f, 0.08f, 0.0f}));
-                    spawn_battle_vfx_locked(1, pt, v3_scale(battle_dir, -0.34f), 0.052f, 0.95f);
-                }
-                // Stroke 2: Center-top (+0.26m) sweeping down-left 「丿」
-                for (int i = 0; i < 6; ++i) {
-                    float u = (float)i / 5.0f;
-                    float sx = -0.26f * u * u;
-                    float sy = 0.26f - 0.50f * u;
-                    Vec3 pt = v3_add(dai_center, v3_add(v3_scale(battle_side, sx), {0.0f, sy, 0.0f}));
-                    spawn_battle_vfx_locked(1, pt, v3_scale(battle_dir, -0.34f), 0.052f, 0.95f);
-                }
-                // Stroke 3: Center (+0.08m) sweeping down-right 「捺」
-                for (int i = 1; i <= 6; ++i) {
-                    float u = (float)i / 6.0f;
-                    float sx = 0.27f * u;
-                    float sy = 0.08f - 0.32f * u;
-                    Vec3 pt = v3_add(dai_center, v3_add(v3_scale(battle_side, sx), {0.0f, sy, 0.0f}));
-                    spawn_battle_vfx_locked(1, pt, v3_scale(battle_dir, -0.34f), 0.052f, 0.95f);
-                }
-                float dmg = (45.0f + next_rand01_locked() * 11.0f) * g_feel.battle_enemy_damage_scale;
-                g_state.pika_hp = fmaxf(0.0f, g_state.pika_hp - dmg);
-                play_anim_locked(21);
-                g_state.pending_event_type = 9;
-                g_state.pending_event_arg  = 4;
-            }
-        } else if (em == EMOVE_DRAGON_CLAW) {
-            // 🐉 龙之爪: Charizard flies right across the arena to Pikachu & slashes with emerald dragon flames!
-            Vec3 lunge_pt = v3_add(p_home, v3_scale(battle_dir, 0.44f));
-            if (t < 0.65f) {
-                g_state.enemy_pos = v3_lerp(e_home, lunge_pt, smoothstepf(0.0f, 1.0f, t / 0.65f));
-            } else if (t < 1.45f) {
-                g_state.enemy_pos = lunge_pt;
-                if (next_rand01_locked() < dt * 40.0f) {
-                    spawn_battle_vfx_locked(2, g_state.enemy_lclaw_world, {0.0f, 0.22f, 0.0f}, 0.048f, 0.30f);
-                    spawn_battle_vfx_locked(2, g_state.enemy_rclaw_world, {0.0f, 0.22f, 0.0f}, 0.048f, 0.30f);
-                }
-            } else {
-                float u = clampf((t - 1.45f) / 0.72f, 0.0f, 1.0f);
-                g_state.enemy_pos = v3_lerp(lunge_pt, e_home, smoothstepf(0.0f, 1.0f, u));
-            }
-            if (!g_state.battle_hit_applied && t >= 0.92f) {
-                g_state.battle_hit_applied = true;
-                float dmg = (38.0f + next_rand01_locked() * 10.0f) * g_feel.battle_enemy_damage_scale;
-                g_state.pika_hp = fmaxf(0.0f, g_state.pika_hp - dmg);
-                play_anim_locked(21);
-                // Emerald X-slash arc across Pikachu!
-                for (int i = -4; i <= 4; ++i) {
-                    Vec3 p1 = v3_add(pika_chest, v3_add(v3_scale(battle_side, i * 0.036f), {0.0f,  i * 0.032f, 0.0f}));
-                    Vec3 p2 = v3_add(pika_chest, v3_add(v3_scale(battle_side, i * 0.036f), {0.0f, -i * 0.032f, 0.0f}));
-                    spawn_battle_vfx_locked(2, p1, {0.0f, 0.05f, 0.0f}, 0.038f, 0.45f);
-                    spawn_battle_vfx_locked(2, p2, {0.0f, 0.05f, 0.0f}, 0.038f, 0.45f);
-                }
-                g_state.pending_event_type = 1;
-                g_state.pending_event_arg  = 12;
-            }
-        } else {
-            // 🌪️ 空气斩: 3 high-speed spinning cyan-white crescent wind-blades!
-            g_state.battle_vfx_emit_acc += dt;
-            if (t > 0.32f && t < 1.35f && g_state.battle_vfx_emit_acc >= 0.30f) {
-                g_state.battle_vfx_emit_acc = 0.0f;
-                Vec3 orig = v3_add(g_state.enemy_chest_world, {(next_rand01_locked()-0.5f)*0.22f, 0.18f, 0.0f});
-                Vec3 dir  = v3_norm(v3_sub(pika_chest, orig));
-                spawn_battle_vfx_locked(3, orig, v3_scale(dir, 3.0f), 0.14f, 0.62f, next_rand01_locked() * 6.0f);
-            }
-            if (!g_state.battle_hit_applied && t >= 0.95f) {
-                g_state.battle_hit_applied = true;
-                float dmg = (30.0f + next_rand01_locked() * 9.0f) * g_feel.battle_enemy_damage_scale;
-                g_state.pika_hp = fmaxf(0.0f, g_state.pika_hp - dmg);
-                play_anim_locked(21);
-                g_state.pending_event_type = 1;
-                g_state.pending_event_arg  = 12;
-            }
-        }
-
-        if (t >= 2.45f) {
-            g_state.enemy_pos = e_home;
-            play_enemy_anim_locked(EANIM_IDLE_BREATHE);
-            if (g_state.pika_hp <= 0.01f) {
-                g_state.battle_phase = BPHASE_DEFEAT;
-                g_state.battle_timer = 0.0f;
+            } else if (p0.hp <= 0.01f) {
+                g_state.battle_phase       = BPHASE_DEFEAT;
+                g_state.battle_timer       = 0.0f;
                 g_state.battle_queued_move = -1;
-                play_anim_locked(21); // Dizzy faint stars!
+                play_combatant_anim_locked(0, (p0.species == BSPEC_PIKACHU) ? 21 : PKMA_FAINT_KO);
+                play_combatant_anim_locked(1, (p1.species == BSPEC_PIKACHU) ? 2  : PKMA_HAPPY_WIN);
                 set_banner_locked(47, 5.5f);
                 g_state.pending_event_type = 1;
                 g_state.pending_event_arg  = 21;
+            } else if (g_state.battle_phase == BPHASE_FIRST_ATTACK) {
+                play_combatant_anim_locked(0, (p0.species == BSPEC_PIKACHU) ? 0 : PKMA_IDLE);
+                play_combatant_anim_locked(1, (p1.species == BSPEC_PIKACHU) ? 0 : PKMA_IDLE);
+                g_state.battle_phase = BPHASE_SECOND_ATTACK;
+                begin_single_cast_locked(g_state.turn_second_actor, g_state.turn_second_move);
+            } else {
+                play_combatant_anim_locked(0, (p0.species == BSPEC_PIKACHU) ? 0 : PKMA_IDLE);
+                play_combatant_anim_locked(1, (p1.species == BSPEC_PIKACHU) ? 0 : PKMA_IDLE);
+                g_state.battle_phase = BPHASE_TURN_END;
+                g_state.battle_timer = 0.0f;
+                g_state.turn_end_step = 0;
+            }
+        }
+    } else if (g_state.battle_phase == BPHASE_TURN_END) {
+        if (g_state.turn_end_step == 0) {
+            g_state.turn_end_step = 1;
+            bool any_dot = false;
+            for (int s = 0; s < 2; ++s) {
+                AppState::BattleCombatant& cb = g_state.combatants[s];
+                if (cb.hp <= 0.01f) continue;
+                if (cb.status == BSTATUS_BRN) {
+                    cb.hp = fmaxf(0.0f, cb.hp - cb.max_hp * (1.0f / 16.0f));
+                    cb.hit_flash_rem = 0.12f;
+                    any_dot = true;
+                    for (int k = 0; k < 16; ++k) {
+                        float a = next_rand01_locked() * 2.0f * PI_F;
+                        spawn_battle_vfx_ex_locked(0, cb.hit_world, {cosf(a)*0.45f, 0.55f, sinf(a)*0.45f},
+                                                   {1.0f, 0.42f, 0.08f}, 0.022f, 0.48f, 1.5f, 0.0f);
+                    }
+                } else if (cb.status == BSTATUS_PSN) {
+                    cb.hp = fmaxf(0.0f, cb.hp - cb.max_hp * (1.0f / 8.0f));
+                    cb.hit_flash_rem = 0.12f;
+                    any_dot = true;
+                    for (int k = 0; k < 16; ++k) {
+                        float a = next_rand01_locked() * 2.0f * PI_F;
+                        spawn_battle_vfx_ex_locked(5, cb.hit_world, {cosf(a)*0.35f, 0.48f, sinf(a)*0.35f},
+                                                   {0.78f, 0.22f, 1.0f}, 0.024f, 0.52f, -0.4f, 0.0f);
+                    }
+                }
+            }
+            if (!any_dot) g_state.battle_timer = 0.60f;
+        }
+        if (g_state.battle_timer >= 0.55f) {
+            if (p1.hp <= 0.01f) {
+                g_state.battle_phase = BPHASE_VICTORY;
+                g_state.battle_timer = 0.0f;
+                play_combatant_anim_locked(1, (p1.species == BSPEC_PIKACHU) ? 21 : PKMA_FAINT_KO);
+                play_combatant_anim_locked(0, (p0.species == BSPEC_PIKACHU) ? 2  : PKMA_HAPPY_WIN);
+                set_banner_locked(46, 5.5f);
+            } else if (p0.hp <= 0.01f) {
+                g_state.battle_phase = BPHASE_DEFEAT;
+                g_state.battle_timer = 0.0f;
+                play_combatant_anim_locked(0, (p0.species == BSPEC_PIKACHU) ? 21 : PKMA_FAINT_KO);
+                set_banner_locked(47, 5.5f);
             } else {
                 g_state.battle_turn_num++;
                 g_state.battle_phase = BPHASE_PLAYER_TURN;
                 g_state.battle_timer = 0.0f;
-                play_anim_locked(0);
-                // If player shouted a voice command during Charizard's turn, arm it to fire right now!
                 if (g_state.battle_queued_move >= 0) {
-                    g_state.battle_voice_fire_delay = 0.42f;
+                    g_state.battle_voice_fire_delay = 0.35f;
                 }
             }
         }
     } else if (g_state.battle_phase == BPHASE_VICTORY) {
-        // Pikachu faces you cheering proudly!
-        Vec3 to_player = v3_sub(head_p, g_state.char_pos);
+        Vec3 to_player = v3_sub(head_p, p0.pos);
         if (hypotf(to_player.x, to_player.z) > 0.05f) {
             float want_y = atan2f(to_player.x, to_player.z);
-            g_state.char_yaw = wrap_angle_pi(g_state.char_yaw + wrap_angle_pi(want_y - g_state.char_yaw) * fminf(1.0f, dt * 5.0f));
+            p0.yaw = wrap_angle_pi(p0.yaw + wrap_angle_pi(want_y - p0.yaw) * fminf(1.0f, dt * 5.0f));
         }
     }
 
-    // Step all active 3D Battle VFX Orbs & Permanent Tail Flame Embers!
-    for (int i = 0; i < MAX_BATTLE_VFX; ++i) {
-        BattleVfxOrb& fx = g_state.battle_vfx[i];
-        if (!fx.active) continue;
-        fx.life += dt;
-        if (fx.life >= fx.max_life) {
-            fx.active = false;
-            continue;
-        }
-        fx.pos  = v3_add(fx.pos, v3_scale(fx.vel, dt));
-        fx.spin += dt * 12.0f;
-        if (fx.kind == 0) {
-            fx.size += dt * 0.11f; // Expanding Flamethrower fireballs!
-            fx.vel.y += dt * 0.35f;
-        } else if (fx.kind == 5) {
-            fx.vel.y -= dt * 1.8f;
-        }
-    }
+    solve_battle_combatant_locked(0, sim_dt);
+    solve_battle_combatant_locked(1, sim_dt);
 
-    // Emit rising fiery sparks from Charizard's swaying tail flame!
-    if (g_state.battle_phase != BPHASE_VICTORY && next_rand01_locked() < dt * 18.0f) {
-        spawn_particle_locked(0, g_state.enemy_tail_tip_world,
-                              {(next_rand01_locked()-0.5f)*0.12f, 0.24f + next_rand01_locked()*0.18f, (next_rand01_locked()-0.5f)*0.12f},
-                              0.016f, 0.55f);
+    g_state.pika_hp          = p0.hp;
+    g_state.pika_max_hp      = p0.max_hp;
+    g_state.pika_hp_vis      = p0.hp_vis;
+    g_state.enemy_hp         = p1.hp;
+    g_state.enemy_max_hp     = p1.max_hp;
+    g_state.enemy_hp_vis     = p1.hp_vis;
+    g_state.enemy_is_shiny   = p1.is_shiny;
+    g_state.enemy_head_world = p1.head_world;
+
+    if (sim_dt > 0.0f) {
+        for (int i = 0; i < MAX_BATTLE_VFX; ++i) {
+            BattleVfxOrb& fx = g_state.battle_vfx[i];
+            if (!fx.active) continue;
+            fx.life += sim_dt;
+            if (fx.life >= fx.max_life) { fx.active = false; continue; }
+            fx.vel.y -= fx.gravity * sim_dt;
+            fx.pos    = v3_add(fx.pos, v3_scale(fx.vel, sim_dt));
+            fx.spin  += sim_dt * 12.0f;
+            float floor_y = g_state.battle_ground_y + fx.size * 0.5f;
+            if (fx.bounce > 0.01f && fx.pos.y < floor_y && fx.vel.y < 0.0f) {
+                fx.pos.y  = floor_y;
+                fx.vel.y  = -fx.vel.y * fx.bounce;
+                fx.vel.x *= 0.78f;
+                fx.vel.z *= 0.78f;
+            }
+        }
+        for (int i = 0; i < MAX_DECALS; ++i) {
+            BattleGroundDecal& dc = g_state.battle_decals[i];
+            if (!dc.active) continue;
+            dc.life += sim_dt;
+            if (dc.life >= dc.max_life) dc.active = false;
+        }
+        for (int s = 0; s < 2; ++s) {
+            const AppState::BattleCombatant& cb = g_state.combatants[s];
+            if (cb.species == BSPEC_CHARIZARD && cb.summon_scale > 0.1f && next_rand01_locked() < sim_dt * 16.0f) {
+                spawn_particle_locked(0, cb.tail_tip_world,
+                    {(next_rand01_locked()-0.5f)*0.12f, 0.24f + next_rand01_locked()*0.18f, (next_rand01_locked()-0.5f)*0.12f},
+                    0.015f, 0.52f);
+            }
+        }
     }
 }
 
@@ -7760,14 +9621,19 @@ static void trigger_ui_button_locked(int btn_id) {
             break;
         }
         case 6: { // 🤲 唤上掌心 / 跳回台面!
+            if (!g_state.bare_hand_cv_enabled) {
+                g_state.bare_hand_cv_enabled = true;
+                g_state.hand_cv_rearm_requested = true;
+                g_state.hand_cv_retry_count = 0;
+            }
             g_state.fetch_state = FETCH_NONE;
             if (!g_state.spatial_pet_mode) {
                 g_state.spatial_pet_mode = true;
                 if (!g_state.platforms[0].active) {
-                    g_state.floor_y = head_p.y - 1.32f;
+                    g_state.floor_y = head_p.y - g_feel.default_floor_drop_m;
                     g_state.platforms[0].active = true;
                     g_state.platforms[0].kind = PLAT_FLOOR;
-                    g_state.platforms[0].center = {head_p.x, g_state.floor_y, head_p.z - 1.0f};
+                    g_state.platforms[0].center = {head_p.x, g_state.floor_y, head_p.z - g_feel.default_floor_fwd_m};
                     g_state.platforms[0].half_x = 1.25f;
                     g_state.platforms[0].half_z = 1.25f;
                 }
@@ -7879,10 +9745,12 @@ static void trigger_ui_button_locked(int btn_id) {
             g_state.pending_event_arg = 4;
             break;
         }
-        case 202: { // 🔴 重新抛投精灵球落地 / 眼前归中
+        case 202: { // Recenter Pokeball drop & top HUD in front of current gaze
             g_state.fetch_state = FETCH_NONE;
             if (g_state.battle_active) stop_pokemon_battle_locked(head_p, gaze_fwd);
             if (g_state.spatial_pet_mode) {
+                g_state.hud_fwd    = gaze_fwd;
+                g_state.hud_center = v3_add(head_p, v3_scale(gaze_fwd, g_feel.ui_top_hud_dist_m));
                 start_pokeball_floor_drop_locked(head_p, gaze_fwd);
             } else {
                 g_state.needs_reanchor = true;
@@ -7915,19 +9783,40 @@ static void trigger_ui_button_locked(int btn_id) {
             stop_pokemon_battle_locked(head_p, gaze_fwd);
             break;
         }
-        case 212: { // 🔄 再战一场 (若刚获胜则解锁 ✨闪光黑喷火龙，否则满血重开!)
-            bool next_shiny = (g_state.battle_phase == BPHASE_VICTORY) ? (!g_state.enemy_is_shiny) : g_state.enemy_is_shiny;
+        case 212: { // 🔄 再战一场 (若刚获胜则解锁/切换 ✨异色对手宝可梦，否则满血重开!)
+            bool next_shiny = (g_state.battle_phase == BPHASE_VICTORY) ? (!g_state.combatants[1].is_shiny) : g_state.combatants[1].is_shiny;
             bool is_mono    = (!g_state.has_6dof_pose && !g_state.spatial_pet_mode);
             start_pokemon_battle_locked(is_mono ? Vec3{0.0f, 0.02f, 0.06f} : head_p,
                                         is_mono ? Vec3{0.0f, 0.0f, -1.0f} : gaze_fwd,
                                         next_shiny, is_mono);
             break;
         }
+        case 214: { // 🔄 切换我方出战宝可梦 (皮卡丘 / 喷火龙 / 水箭龟 / 妙蛙花 / 超梦)
+            set_battle_species_locked(0, -1);
+            break;
+        }
+        case 215: { // 🔄 切换对手宝可梦 (皮卡丘 / 喷火龙 / 水箭龟 / 妙蛙花 / 超梦)
+            set_battle_species_locked(1, -1);
+            break;
+        }
+        case 220: { // ✋ 手势开关 (移植自《东京夜空激战XR》：点击后唤醒双目手势神经网络，不用时休眠省电!)
+            g_state.bare_hand_cv_enabled = !g_state.bare_hand_cv_enabled;
+            g_state.hand_cv_rearm_requested = true;
+            g_state.hand_cv_retry_timer = 0.0f;
+            g_state.hand_cv_retry_count = 0;
+            if (!g_state.bare_hand_cv_enabled) {
+                reset_single_hand_tracking_locked(g_state.hands[0]);
+                reset_single_hand_tracking_locked(g_state.hands[1]);
+            }
+            g_state.pending_event_type = 7;
+            g_state.pending_event_arg  = g_state.bare_hand_cv_enabled ? 6 : 3;
+            break;
+        }
         case 300:
         case 301:
         case 302:
         case 303:
-        case 304: { // 直接点击/手势触发皮卡丘技能 0..4!
+        case 304: { // 直接点击/手势触发当前出战宝可梦技能槽 0..3!
             queue_or_cast_battle_move_locked(btn_id - 300, false);
             break;
         }
@@ -8169,22 +10058,34 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
     }
 
     if (!g_state.has_6dof_pose) {
-        mat4_identity(g_state.head_pose.m);
+        if (!is_mono_phone && !g_state.ext_glasses_connected && g_state.has_sensor_quat) {
+            quat_to_mat4(g_state.head_pose.m, g_state.sensor_quat);
+        } else {
+            mat4_identity(g_state.head_pose.m);
+        }
     }
 
-    Vec3 head_p     = {g_state.head_pose.m[12], g_state.head_pose.m[13], g_state.head_pose.m[14]};
-    Vec3 raw_right  = v3_norm({g_state.head_pose.m[0], g_state.head_pose.m[1], g_state.head_pose.m[2]});
-    Vec3 gaze_fwd   = v3_norm({-g_state.head_pose.m[8], -g_state.head_pose.m[9], -g_state.head_pose.m[10]});
-    Vec3 head_up    = v3_norm(v3_cross(raw_right, gaze_fwd));
-    Vec3 head_right = v3_norm(v3_cross(gaze_fwd, head_up));
+    Vec3 head_p    = {g_state.head_pose.m[12], g_state.head_pose.m[13], g_state.head_pose.m[14]};
+    if (!v3_finite(head_p)) head_p = {0.0f, 0.0f, 0.0f};
+    Vec3 raw_right = v3_norm({g_state.head_pose.m[0], g_state.head_pose.m[1], g_state.head_pose.m[2]});
+    Vec3 gaze_fwd  = v3_norm({-g_state.head_pose.m[8], -g_state.head_pose.m[9], -g_state.head_pose.m[10]});
+    if (v3_len(raw_right) < 0.5f) raw_right = {1.0f, 0.0f, 0.0f};
+    if (v3_len(gaze_fwd)  < 0.5f) gaze_fwd  = {0.0f, 0.0f, -1.0f};
+    Vec3 head_up = v3_cross(raw_right, gaze_fwd);
+    if (v3_len(head_up) < 0.15f) {
+        head_up = v3_norm({g_state.head_pose.m[4], g_state.head_pose.m[5], g_state.head_pose.m[6]});
+        if (v3_len(head_up) < 0.5f) head_up = {0.0f, 1.0f, 0.0f};
+    } else {
+        head_up = v3_norm(head_up);
+    }
+    Vec3 head_right = v3_cross(gaze_fwd, head_up);
+    head_right = (v3_len(head_right) > 0.15f) ? v3_norm(head_right) : raw_right;
 
-    // Automatically enter Room-Scale Spatial Pet Mode with 3D PokéBall Gravity Drop once 6DoF locks on AR Glasses!
+    // Automatically enter Room-Scale Spatial Pet Mode with 3D Pokeball Gravity Drop once 6DoF locks on AR Glasses!
     if (!is_mono_phone && g_state.has_6dof_pose && !g_state.spatial_auto_started) {
         g_state.spatial_auto_started = true;
         g_state.needs_reanchor = false;
-        Vec3 h_fwd = {gaze_fwd.x, 0.0f, gaze_fwd.z};
-        float hl = v3_len(h_fwd);
-        h_fwd = (hl > 0.05f) ? v3_scale(h_fwd, 1.0f / hl) : Vec3{0.0f, 0.0f, -1.0f};
+        Vec3 h_fwd = extract_stable_horiz_fwd(g_state.head_pose.m, gaze_fwd);
         g_state.anchor_up    = {0.0f, 1.0f, 0.0f};
         g_state.anchor_fwd   = h_fwd;
         g_state.anchor_right = v3_norm(v3_cross(h_fwd, g_state.anchor_up));
@@ -8214,18 +10115,19 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
         g_state.needs_reanchor = false;
     }
 
-    // Keep the fixed small ▼ triangle pinned at the top-center of your XREAL view when collapsed
-    // (even when looking down at your hand or floor!), and hold it rock-steady in 3D when expanded!
+    // Keep the fixed small top triangle pinned at the top-center of your XREAL view when collapsed
+    // (even when looking straight down at your hand or floor!), and hold it rock-steady in 3D when expanded!
     if (!is_mono_phone) {
         if (g_state.spatial_pet_mode) {
-            Vec3 h_fwd = {gaze_fwd.x, 0.0f, gaze_fwd.z};
-            float hl = v3_len(h_fwd);
-            if (hl > 0.08f) {
-                h_fwd = v3_scale(h_fwd, 1.0f / hl);
-                g_state.anchor_up    = {0.0f, 1.0f, 0.0f};
-                g_state.anchor_fwd   = v3_norm(v3_lerp(g_state.anchor_fwd, h_fwd, fminf(1.0f, dt * 4.5f)));
-                g_state.anchor_right = v3_norm(v3_cross(g_state.anchor_fwd, g_state.anchor_up));
+            Vec3 h_fwd = extract_stable_horiz_fwd(g_state.head_pose.m, g_state.anchor_fwd);
+            g_state.anchor_up = {0.0f, 1.0f, 0.0f};
+            if (v3_dot(g_state.anchor_fwd, h_fwd) < -0.75f) {
+                g_state.anchor_fwd = h_fwd;
+            } else {
+                Vec3 mix_f = v3_lerp(g_state.anchor_fwd, h_fwd, fminf(1.0f, dt * 4.5f));
+                g_state.anchor_fwd = (v3_len(mix_f) > 0.10f) ? v3_norm(mix_f) : h_fwd;
             }
+            g_state.anchor_right = v3_norm(v3_cross(g_state.anchor_fwd, g_state.anchor_up));
         }
         Vec3 tri_cur = get_toggle_tri_world_pos();
         bool aiming_tri = false;
@@ -8236,37 +10138,77 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                 aiming_tri = true;
             }
         }
-        if (!g_state.spatial_ui_expanded) {
-            float hud_rate = aiming_tri ? 1.5f : 14.0f;
-            g_state.hud_fwd    = v3_norm(v3_lerp(g_state.hud_fwd, gaze_fwd, fminf(1.0f, dt * hud_rate)));
-            g_state.hud_up     = v3_norm(v3_lerp(g_state.hud_up,  head_up,  fminf(1.0f, dt * hud_rate)));
-            g_state.hud_right  = v3_norm(v3_cross(g_state.hud_fwd, g_state.hud_up));
-            g_state.hud_up     = v3_norm(v3_cross(g_state.hud_right, g_state.hud_fwd));
-            Vec3 desired_hud   = v3_add(head_p, v3_scale(g_state.hud_fwd, g_feel.ui_top_hud_dist_m));
-            g_state.hud_center = v3_lerp(g_state.hud_center, desired_hud, fminf(1.0f, dt * (aiming_tri ? 2.0f : 16.0f)));
-        } else if (v3_dot(g_state.hud_fwd, gaze_fwd) < 0.84f) {
-            g_state.hud_fwd    = v3_norm(v3_lerp(g_state.hud_fwd, gaze_fwd, fminf(1.0f, dt * 5.0f)));
-            g_state.hud_up     = v3_norm(v3_lerp(g_state.hud_up,  head_up,  fminf(1.0f, dt * 5.0f)));
-            g_state.hud_right  = v3_norm(v3_cross(g_state.hud_fwd, g_state.hud_up));
-            g_state.hud_up     = v3_norm(v3_cross(g_state.hud_right, g_state.hud_fwd));
-            g_state.hud_center = v3_lerp(g_state.hud_center, v3_add(head_p, v3_scale(g_state.hud_fwd, g_feel.ui_top_hud_dist_m)), fminf(1.0f, dt * 6.0f));
+        auto update_hud_basis_safe = [&](float rate, float pos_rate) {
+            Vec3 nf = v3_lerp(g_state.hud_fwd, gaze_fwd, fminf(1.0f, dt * rate));
+            g_state.hud_fwd = (v3_len(nf) > 0.15f) ? v3_norm(nf) : gaze_fwd;
+            Vec3 nu = v3_lerp(g_state.hud_up, head_up, fminf(1.0f, dt * rate));
+            g_state.hud_up  = (v3_len(nu) > 0.15f) ? v3_norm(nu) : head_up;
+            Vec3 nr = v3_cross(g_state.hud_fwd, g_state.hud_up);
+            g_state.hud_right = (v3_len(nr) > 0.08f) ? v3_norm(nr) : head_right;
+            Vec3 u2 = v3_cross(g_state.hud_right, g_state.hud_fwd);
+            g_state.hud_up    = (v3_len(u2) > 0.08f) ? v3_norm(u2) : head_up;
+            Vec3 desired_hud  = v3_add(head_p, v3_scale(g_state.hud_fwd, g_feel.ui_top_hud_dist_m));
+            g_state.hud_center = v3_lerp(g_state.hud_center, desired_hud, fminf(1.0f, dt * pos_rate));
+        };
+        if (!aiming_tri && v3_dot(g_state.hud_fwd, gaze_fwd) < (g_state.spatial_ui_expanded ? 0.78f : 0.86f)) {
+            update_hud_basis_safe(4.2f, 4.8f);
         }
     }
 
     g_state.ui_open_blend += ((g_state.spatial_ui_expanded ? 1.0f : 0.0f) - g_state.ui_open_blend) * fminf(1.0f, dt * 10.0f);
 
     if (!g_state.ray_dragging && !g_state.grab_two_hands) {
-        g_state.char_yaw += g_state.vel_yaw * dt;
+        g_state.char_yaw += (g_state.vel_yaw + g_state.gamepad_yaw_rate * 2.4f) * dt;
         g_state.vel_yaw *= powf(0.14f, dt);
+        if (fabsf(g_state.gamepad_pitch_rate) > 0.01f) {
+            g_state.char_pitch = clampf(g_state.char_pitch + g_state.gamepad_pitch_rate * 1.1f * dt, -0.45f, 0.45f);
+        }
+    }
+
+    // Decoupled Gamepad Left-Stick Locomotion (moves Pikachu in world space, 100% independent of 6DoF head camera!)
+    if (!g_state.battle_active && !g_state.grab_one_hand && !g_state.grab_two_hands) {
+        float gmag = hypotf(g_state.gamepad_walk_input.x, g_state.gamepad_walk_input.z);
+        if (gmag > 0.08f) {
+            Vec3 hf = extract_stable_horiz_fwd(g_state.head_pose.m, gaze_fwd);
+            Vec3 hr = {-hf.z, 0.0f, hf.x};
+            Vec3 mdir = v3_add(v3_scale(hr, g_state.gamepad_walk_input.x),
+                               v3_scale(hf, -g_state.gamepad_walk_input.z));
+            float mlen = v3_len(mdir);
+            if (mlen > 0.01f) {
+                Vec3 udir = v3_scale(mdir, 1.0f / mlen);
+                float spd = (gmag > 0.58f ? 0.62f : 0.34f) * fminf(1.0f, gmag);
+                if (g_state.spatial_pet_mode && g_state.pet_loco_state != PET_ON_HAND && g_state.pet_loco_state != PET_POKEBALL_DROP) {
+                    g_state.pet_loco_state = PET_SURFACE_IDLE;
+                    g_state.char_pos.x += udir.x * spd * dt;
+                    g_state.char_pos.z += udir.z * spd * dt;
+                    int cp = g_state.cur_platform;
+                    if (cp >= 0 && cp < MAX_PLATFORMS && g_state.platforms[cp].active) {
+                        g_state.platforms[cp].center.x = v3_lerp(g_state.platforms[cp].center, g_state.char_pos, fminf(1.0f, dt * 1.5f)).x;
+                        g_state.platforms[cp].center.z = v3_lerp(g_state.platforms[cp].center, g_state.char_pos, fminf(1.0f, dt * 1.5f)).z;
+                        g_state.char_pos.y = g_state.platforms[cp].center.y;
+                    }
+                    float want_yaw = atan2f(udir.x, udir.z);
+                    float dyaw = wrap_angle_pi(want_yaw - g_state.char_yaw);
+                    g_state.char_yaw = wrap_angle_pi(g_state.char_yaw + dyaw * fminf(1.0f, dt * 10.0f));
+                } else if (!g_state.spatial_pet_mode) {
+                    g_state.char_pos.x = clampf(g_state.char_pos.x + udir.x * spd * 0.55f * dt, head_p.x - 1.2f, head_p.x + 1.2f);
+                    g_state.char_pos.z = clampf(g_state.char_pos.z + udir.z * spd * 0.55f * dt, head_p.z - 2.2f, head_p.z - 0.32f);
+                }
+                int walk_anim = (gmag > 0.58f) ? 15 : 16;
+                if (g_state.current_anim != walk_anim) {
+                    play_anim_locked(walk_anim);
+                }
+                g_state.manual_action_hold_timer = 0.45f;
+            }
+        }
     }
 
     // ========================================================================
-    // 00. Step Pokémon Turn-Based AR Battle & Enemy Boss Charizard Skeleton!
+    // 00. Step Symmetric 5-Pokémon Turn-Based AR Battle & 6-Ultimate Timeline!
     // ========================================================================
     g_state.battle_hovered_card = -1;
     if (g_state.battle_active) {
         step_pokemon_battle_locked(dt, is_mono_phone, head_p, gaze_fwd, head_up);
-        solve_enemy_charizard_locked(dt);
     }
 
     // ========================================================================
@@ -9306,10 +11248,10 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                     if (!g_state.spatial_pet_mode) {
                         g_state.spatial_pet_mode = true;
                         if (!g_state.platforms[0].active) {
-                            g_state.floor_y = head_p.y - 1.32f;
+                            g_state.floor_y = head_p.y - g_feel.default_floor_drop_m;
                             g_state.platforms[0].active = true;
                             g_state.platforms[0].kind = PLAT_FLOOR;
-                            g_state.platforms[0].center = {head_p.x, g_state.floor_y, head_p.z - 1.0f};
+                            g_state.platforms[0].center = {head_p.x, g_state.floor_y, head_p.z - g_feel.default_floor_fwd_m};
                             g_state.platforms[0].half_x = 1.25f;
                             g_state.platforms[0].half_z = 1.25f;
                         }
@@ -9365,9 +11307,11 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
         float hy_up  = v3_dot(rel_h, head_up);
         float v_norm = ((hy_up / hz_fwd) - bot_tan) / (top_tan - bot_tan);
 
+        float rest_enter = (g_state.spatial_ui_expanded || g_state.battle_active) ? 0.05f : 0.09f;
+        float rest_exit  = (g_state.spatial_ui_expanded || g_state.battle_active) ? 0.09f : 0.14f;
         if (active_manip) hd.in_rest_zone = false;
-        else if (!hd.in_rest_zone && v_norm < 0.18f) hd.in_rest_zone = true;
-        else if (hd.in_rest_zone && v_norm > 0.23f) hd.in_rest_zone = false;
+        else if (!hd.in_rest_zone && v_norm < rest_enter) hd.in_rest_zone = true;
+        else if (hd.in_rest_zone && v_norm > rest_exit) hd.in_rest_zone = false;
 
         hd.rest_fade += ((hd.in_rest_zone ? 1.0f : 0.0f) - hd.rest_fade) * fminf(1.0f, dt * 8.0f);
         if (hd.in_rest_zone || is_perch_hand) {
@@ -9682,7 +11626,7 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                                 hd.pose != GEST_FIST && v3_len(hd.index_vel) < 0.92f &&
                                 g_state.button_cooldown <= 0.0f);
 
-        float t_tri = intersect_ray_sphere(hd.ray_origin, hd.ray_dir, tri_p, 0.038f);
+        float t_tri = intersect_ray_sphere(hd.ray_origin, hd.ray_dir, tri_p, 0.045f);
         if (t_tri > 0.0f && t_tri < best_t) {
             best_t = t_tri;
             hd.ray_hover_toggle = true;
@@ -9696,7 +11640,7 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                 Vec3 bp = get_play_button_world_pos(slot);
                 float db = v3_dist(hd.index_tip, bp);
                 if (db < min_poke_dist) min_poke_dist = db;
-                float tb = intersect_ray_sphere(hd.ray_origin, hd.ray_dir, bp, 0.042f);
+                float tb = intersect_ray_sphere(hd.ray_origin, hd.ray_dir, bp, 0.048f);
                 if (tb > 0.0f && tb < best_t) {
                     best_t = tb;
                     hd.ray_hover_toggle = false;
@@ -9721,19 +11665,20 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
             g_state.pending_event_arg = 1;
         }
 
-        // 3D Pokémon Battle Floating Skill Cards (Direct Finger Tap OR Ray Pinch Click!)
+        // 3D Pokémon Battle Floating Skill Cards & Roster Switcher Pills (Direct Finger Tap OR Ray Pinch Click!)
         int hovered_bcard_local = -1;
         if (g_state.battle_active && !g_state.spatial_ui_expanded) {
             bool on_result = (g_state.battle_phase == BPHASE_VICTORY || g_state.battle_phase == BPHASE_DEFEAT);
             bool player_turn_ready = (g_state.battle_phase == BPHASE_PLAYER_TURN && g_state.battle_voice_fire_delay <= 0.0f);
             int first_c = on_result ? 4 : 0;
-            int last_c  = 5;
+            int last_c  = on_result ? 5 : 7;
             for (int cid = first_c; cid <= last_c; ++cid) {
-                if (cid < 4 && !player_turn_ready) continue; // Only clickable during Player's Turn (Voice queues anytime!)
+                if (cid == 4 && !on_result) continue;
+                if (cid < 4 && !player_turn_ready) continue; // Move cards clickable during Player's Turn (Voice queues anytime!)
                 Vec3 cp = get_battle_card_world_pos(cid);
                 float dc = v3_dist(hd.index_tip, cp);
                 if (dc < min_poke_dist) min_poke_dist = dc;
-                float hit_r = (cid < 4) ? 0.044f : 0.038f;
+                float hit_r = (cid < 4) ? 0.052f : 0.042f;
                 float tc = intersect_ray_sphere(hd.ray_origin, hd.ray_dir, cp, hit_r);
                 if (tc > 0.0f && tc < best_t) {
                     best_t = tc;
@@ -9743,14 +11688,16 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                     g_state.battle_hovered_card = cid;
                     hd.ray_end = v3_add(hd.ray_origin, v3_scale(hd.ray_dir, tc));
                 }
-                // Direct bare-finger tap right onto the 3D Battle Move Card!
+                // Direct bare-finger tap right onto the 3D Battle Move Card / Switcher Pill!
                 if (can_direct_poke && dc < g_feel.ui_direct_poke_radius_m) {
                     g_state.button_cooldown = g_feel.ui_button_cooldown_sec;
                     hd.ui_poke_armed = false;
                     can_direct_poke  = false;
-                    if (cid < 4)      queue_or_cast_battle_move_locked(cid, false);
+                    if (cid < 4)       queue_or_cast_battle_move_locked(cid, false);
                     else if (cid == 4) trigger_ui_button_locked(212);
-                    else               trigger_ui_button_locked(211);
+                    else if (cid == 5) trigger_ui_button_locked(211);
+                    else if (cid == 6) trigger_ui_button_locked(214);
+                    else if (cid == 7) trigger_ui_button_locked(215);
                 }
             }
         }
@@ -9778,9 +11725,11 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
                 trigger_ui_button_locked(hd.ray_hover_btn);
             } else if (hovered_bcard_local >= 0) {
                 g_state.button_cooldown = 0.42f;
-                if (hovered_bcard_local < 4)      queue_or_cast_battle_move_locked(hovered_bcard_local, false);
+                if (hovered_bcard_local < 4)       queue_or_cast_battle_move_locked(hovered_bcard_local, false);
                 else if (hovered_bcard_local == 4) trigger_ui_button_locked(212);
-                else                               trigger_ui_button_locked(211);
+                else if (hovered_bcard_local == 5) trigger_ui_button_locked(211);
+                else if (hovered_bcard_local == 6) trigger_ui_button_locked(214);
+                else if (hovered_bcard_local == 7) trigger_ui_button_locked(215);
             }
         }
 
@@ -10317,15 +12266,29 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
     g_state.mutual_gaze_blend += (((g_state.mutual_gaze_active_tmr > 0.0f) ? 1.0f : 0.0f) - g_state.mutual_gaze_blend) * fminf(1.0f, dt * 5.0f);
 
     // Solve Skeleton + Springs + IK + World Touch Anchors!
-    solve_skeleton_and_zones_locked(dt, gaze_ik_target);
+    float pika_solve_dt = dt;
+    if (g_state.battle_active && g_state.combatants[0].species == BSPEC_PIKACHU) {
+        if (g_state.battle_hitstop_rem > 0.0f || g_state.combatants[0].status == BSTATUS_FRZ) {
+            pika_solve_dt = 0.0f;
+        } else if ((g_state.battle_phase == BPHASE_VICTORY || g_state.battle_phase == BPHASE_DEFEAT) &&
+                   g_state.battle_timer < 1.05f) {
+            pika_solve_dt = dt * 0.30f;
+        }
+    }
+    solve_skeleton_and_zones_locked(pika_solve_dt, gaze_ik_target);
+    if (g_state.battle_active && g_state.combatants[0].species == BSPEC_PIKACHU) {
+        g_state.combatants[0].tail_tip_world = g_state.zone_tail;
+    }
 
     // ========================================================================
     // E. Update 3D Props, Lightning Bolts, Berry Parabola, PokéBall & Particles
     // ========================================================================
     Vec3 c_fwd_world = get_char_front_world();
+    bool pika_companion_props = (!g_state.battle_active || g_state.combatants[0].species == BSPEC_PIKACHU);
     // 1. Thunderbolt / Volt Tackle / Angry Stomp procedural 3D lightning bolts!
-    if ((g_state.current_anim == 5 && fmodf(g_state.anim_time, 2.8f) > 0.75f && fmodf(g_state.anim_time, 2.8f) < 2.2f) ||
-        g_state.current_anim == 9 || g_state.current_anim == 19) {
+    if (pika_companion_props &&
+        ((g_state.current_anim == 5 && fmodf(g_state.anim_time, 2.8f) > 0.75f && fmodf(g_state.anim_time, 2.8f) < 2.2f) ||
+         g_state.current_anim == 9 || g_state.current_anim == 19)) {
         if (next_rand01_locked() < dt * (g_state.current_anim == 5 ? 28.0f : 12.0f)) {
             Vec3 origin = (next_rand01_locked() > 0.35f)
                         ? ((next_rand01_locked() > 0.5f) ? g_state.zone_lcheek : g_state.zone_rcheek)
@@ -10480,37 +12443,105 @@ static void update_scene_and_interactions(float dt, bool is_mono_phone) {
         if (g_state.bolts[i].life >= g_state.bolts[i].max_life) g_state.bolts[i].active = false;
     }
 
-    // Live Telemetry String for Phone Display 0
-    const char* form_names[4] = {"雄性", "雌性爱心尾", "闪光", "37骨幻灵兽"};
-    int tracked_hands = (g_state.hands[0].tracked ? 1 : 0) + (g_state.hands[1].tracked ? 1 : 0);
-    int num_plats = 0;
-    for (int i = 0; i < MAX_PLATFORMS; ++i) if (g_state.platforms[i].active) num_plats++;
-
-    const char* place_str = "🎯眼前测试台";
-    if (g_state.fetch_state == FETCH_BALL_FLYING || g_state.fetch_state == FETCH_PIKA_SCOOP) {
-        place_str = "🎾狂奔追球中";
-    } else if (g_state.fetch_state == FETCH_PIKA_RETURN) {
-        place_str = "🎾抱球跑回中";
-    } else if (g_state.fetch_state == FETCH_PIKA_OFFER) {
-        place_str = "🎾双手献球中";
-    } else if (g_state.spatial_pet_mode) {
-        if (g_state.pet_loco_state == PET_POKEBALL_DROP) place_str = "🔴精灵球落地中";
-        else if (g_state.pet_loco_state == PET_ON_HAND)  place_str = "🤲手掌心兜风中";
-        else if (g_state.pet_loco_state == PET_JUMP_ARC || g_state.pet_loco_state == PET_JUMP_PREP) place_str = "🦘空间跨台跳跃";
-        else {
-            int pk = g_state.platforms[g_state.cur_platform].kind;
-            place_str = (pk == PLAT_HIGH) ? "🖥️桌面巡游" : ((pk == PLAT_LOW) ? "🪑椅/床巡游" : "🏠地面巡游");
+    // Bulletproof Self-Healing Guard: if any NaN, underground plane spike, or >4.8m drift ever occurs,
+    // immediately restore Pikachu cleanly in front of the player in the SAME 72Hz frame!
+    if (!g_state.battle_active) {
+        bool bad_state = !v3_finite(g_state.char_pos) || !isfinite(g_state.char_yaw) ||
+                         !isfinite(g_state.char_scale) || !isfinite(g_state.gpu_bone_mats[0]) ||
+                         !isfinite(g_state.eval_pose.summon_scale) ||
+                         (g_state.char_pos.y < head_p.y - 2.75f) ||
+                         (g_state.char_pos.y > head_p.y + 1.45f) ||
+                         (v3_dist(g_state.char_pos, head_p) > 4.8f);
+        if (bad_state) {
+            g_state.gaze_rot_smooth = {0.0f, 0.0f, 0.0f};
+            g_state.spring_lear = {};
+            g_state.spring_rear = {};
+            g_state.spring_tail = {};
+            g_state.spring_init = false;
+            g_state.pokeball_active = false;
+            if (g_state.spatial_pet_mode) {
+                Vec3 hf = extract_stable_horiz_fwd(g_state.head_pose.m, gaze_fwd);
+                g_state.floor_y = head_p.y - g_feel.default_floor_drop_m;
+                g_state.floor_from_slam = false;
+                g_state.platforms[0].active = true;
+                g_state.platforms[0].kind = PLAT_FLOOR;
+                g_state.platforms[0].center = {head_p.x + hf.x * g_feel.default_floor_fwd_m, g_state.floor_y, head_p.z + hf.z * g_feel.default_floor_fwd_m};
+                g_state.cur_platform = 0;
+                g_state.pet_loco_state = PET_SURFACE_IDLE;
+                g_state.char_pos = g_state.platforms[0].center;
+                g_state.char_scale = g_state.surface_base_scale;
+                g_state.char_yaw = atan2f(head_p.x - g_state.char_pos.x, head_p.z - g_state.char_pos.z);
+                g_state.char_pitch = 0.0f;
+            } else {
+                g_state.char_pos = v3_add(head_p, v3_sub(v3_scale(gaze_fwd, 0.62f), v3_scale(head_up, 0.145f)));
+                g_state.char_scale = 0.54f;
+                g_state.char_yaw = 0.0f;
+                g_state.char_pitch = 0.0f;
+            }
+            solve_skeleton_and_zones_locked(0.0f, head_p);
+            LOGW("[SelfHealGuard] Restored Pikachu to safe visible anchor!");
         }
     }
-    snprintf(g_state.status_line, sizeof(g_state.status_line),
-             "%s(台面:%d) | %s[%02d/24] | 6DoF:%s 手:%d%s",
-             place_str,
-             num_plats,
-             form_names[g_state.current_form & 3],
-             g_state.current_anim + 1,
-             g_state.has_6dof_pose ? "稳" : "待",
-             tracked_hands,
-             g_state.pet_head_amount > 0.2f ? " 💕" : "");
+
+    // Live Telemetry String for Phone Display 0
+    const char* form_names[4] = {"雄性", "雌性爱心尾", "闪光", "37骨幻灵兽"};
+    const char* spec_names[5] = {"皮卡丘", "喷火龙", "水箭龟", "妙蛙花", "超梦"};
+    int tracked_hands = (g_state.hands[0].tracked ? 1 : 0) + (g_state.hands[1].tracked ? 1 : 0);
+
+    if (g_state.battle_active) {
+        const AppState::BattleCombatant& c0 = g_state.combatants[0];
+        const AppState::BattleCombatant& c1 = g_state.combatants[1];
+        if (g_state.bare_hand_cv_enabled) {
+            snprintf(g_state.status_line, sizeof(g_state.status_line),
+                     "⚔️R%d | %s(%d/%d) vs %s%s(%d/%d) | 🖐手势:开启(手:%d)",
+                     g_state.battle_turn_num,
+                     spec_names[c0.species % 5], (int)ceilf(c0.hp), (int)ceilf(c0.max_hp),
+                     c1.is_shiny ? "✨" : "", spec_names[c1.species % 5],
+                     (int)ceilf(c1.hp), (int)ceilf(c1.max_hp),
+                     tracked_hands);
+        } else {
+            snprintf(g_state.status_line, sizeof(g_state.status_line),
+                     "⚔️R%d | %s(%d/%d) vs %s%s(%d/%d) | ✋手势:休眠(点开)",
+                     g_state.battle_turn_num,
+                     spec_names[c0.species % 5], (int)ceilf(c0.hp), (int)ceilf(c0.max_hp),
+                     c1.is_shiny ? "✨" : "", spec_names[c1.species % 5],
+                     (int)ceilf(c1.hp), (int)ceilf(c1.max_hp));
+        }
+    } else {
+        const char* place_str = "🎯眼前测试台";
+        if (g_state.fetch_state == FETCH_BALL_FLYING || g_state.fetch_state == FETCH_PIKA_SCOOP) {
+            place_str = "🎾狂奔追球中";
+        } else if (g_state.fetch_state == FETCH_PIKA_RETURN) {
+            place_str = "🎾抱球跑回中";
+        } else if (g_state.fetch_state == FETCH_PIKA_OFFER) {
+            place_str = "🎾双手献球中";
+        } else if (g_state.spatial_pet_mode) {
+            if (g_state.pet_loco_state == PET_POKEBALL_DROP) place_str = "🔴精灵球落地中";
+            else if (g_state.pet_loco_state == PET_ON_HAND)  place_str = "🤲手掌心兜风中";
+            else if (g_state.pet_loco_state == PET_JUMP_ARC || g_state.pet_loco_state == PET_JUMP_PREP) place_str = "🦘空间跨台跳跃";
+            else {
+                int pk = g_state.platforms[g_state.cur_platform].kind;
+                place_str = (pk == PLAT_HIGH) ? "🖥️桌面巡游" : ((pk == PLAT_LOW) ? "🪑椅/床巡游" : "🏠地面巡游");
+            }
+        }
+        if (g_state.bare_hand_cv_enabled) {
+            snprintf(g_state.status_line, sizeof(g_state.status_line),
+                     "%s | %s[%02d/24] | 6DoF:%s | 🖐手势:开启(手:%d)%s",
+                     place_str,
+                     form_names[g_state.current_form & 3],
+                     g_state.current_anim + 1,
+                     g_state.has_6dof_pose ? "稳" : "待",
+                     tracked_hands,
+                     g_state.pet_head_amount > 0.2f ? " 💕" : "");
+        } else {
+            snprintf(g_state.status_line, sizeof(g_state.status_line),
+                     "%s | %s[%02d/24] | 6DoF:%s | ✋手势:休眠(点击上方开关)",
+                     place_str,
+                     form_names[g_state.current_form & 3],
+                     g_state.current_anim + 1,
+                     g_state.has_6dof_pose ? "稳" : "待");
+        }
+    }
 
     pthread_mutex_unlock(&g_state.lock);
 }
@@ -10657,7 +12688,15 @@ static void render_viewport_scene(int eye_idx, int vp_x, int vp_y, int vp_w, int
     Vec3 head_center = mono_phone ? eye_pos : Vec3{g_state.head_pose.m[12], g_state.head_pose.m[13], g_state.head_pose.m[14]};
     Vec3 raw_right   = v3_norm({eye_world[0], eye_world[1], eye_world[2]});
     Vec3 gaze_fwd    = v3_norm({-eye_world[8], -eye_world[9], -eye_world[10]});
-    Vec3 cur_head_up = v3_norm(v3_cross(raw_right, gaze_fwd));
+    if (v3_len(raw_right) < 0.5f) raw_right = {1.0f, 0.0f, 0.0f};
+    if (v3_len(gaze_fwd)  < 0.5f) gaze_fwd  = {0.0f, 0.0f, -1.0f};
+    Vec3 cur_head_up = v3_cross(raw_right, gaze_fwd);
+    if (v3_len(cur_head_up) < 0.15f) {
+        cur_head_up = v3_norm({eye_world[4], eye_world[5], eye_world[6]});
+        if (v3_len(cur_head_up) < 0.5f) cur_head_up = {0.0f, 1.0f, 0.0f};
+    } else {
+        cur_head_up = v3_norm(cur_head_up);
+    }
 
     float view[16], proj[16], vp[16];
     mat4_invert_rigid(view, eye_world);
@@ -10665,137 +12704,235 @@ static void render_viewport_scene(int eye_idx, int vp_x, int vp_y, int vp_w, int
         float aspect = (float)vp_w / fmaxf(1.0f, (float)vp_h);
         float tv = tanf(22.0f * PI_F / 180.0f);
         float th = tv * aspect;
-        mat4_frustum_fov(proj, -th, th, tv, -tv, 0.05f, 25.0f);
+        mat4_frustum_fov(proj, -th, th, tv, -tv, 0.025f, 25.0f);
     } else {
         const NRFov4f& fov = g_state.eye_fov[eye_idx];
-        mat4_frustum_fov(proj, fov.left_tan, fov.right_tan, fov.top_tan, fov.bottom_tan, 0.05f, 25.0f);
+        mat4_frustum_fov(proj, fov.left_tan, fov.right_tan, fov.top_tan, fov.bottom_tan, 0.025f, 25.0f);
     }
     mat4_mul(vp, proj, view);
 
     Vec3 key_light = v3_add(head_center, v3_add(v3_scale(raw_right, 0.35f), v3_scale(cur_head_up, 0.55f)));
 
     // ========================================================================
-    // PASS A: Opaque Skinned 3D Character + Opaque 3D Props (True Z-Buffer Depth!)
+    // PASS A: Opaque Skinned 3D Characters + Opaque 3D Props (True Z-Buffer Depth!)
     // ========================================================================
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
+    glDisable(GL_CULL_FACE);
 
-    int mslot = get_active_model_slot();
-    const SkinnedModel& mdl = g_models[mslot];
-    const CharPose& cp = g_state.eval_pose;
+    auto eye_uv = [&](int t) -> Vec3 {
+        int col = (t >= 4) ? 1 : 0;
+        int row = (t >= 4) ? (t - 4) : t;
+        return {col * 0.5f, row * 0.25f, 0.0f};
+    };
+    auto mouth_uv = [&](int t) -> Vec3 {
+        int col = (t >= 4) ? 1 : 0;
+        int row = (t >= 4) ? (t - 4) : t;
+        return {col * 0.5f, row * 0.25f, 0.0f};
+    };
 
-    if (mdl.ready && g_prog_skinned != 0 && cp.summon_scale > 0.025f) {
-        float m_char[16];
-        build_char_world_matrix(m_char, cp.summon_scale);
+    if (!g_state.battle_active) {
+        int mslot = get_active_model_slot();
+        const SkinnedModel& mdl = g_models[mslot];
+        const CharPose& cp = g_state.eval_pose;
 
-        glUseProgram(g_prog_skinned);
-        glUniformMatrix4fv(glGetUniformLocation(g_prog_skinned, "uVP"), 1, GL_FALSE, vp);
-        glUniformMatrix4fv(glGetUniformLocation(g_prog_skinned, "uModel"), 1, GL_FALSE, m_char);
-        glUniformMatrix4fv(glGetUniformLocation(g_prog_skinned, "uBoneMats"), mdl.num_bones, GL_FALSE, g_state.gpu_bone_mats);
-        glUniform3f(glGetUniformLocation(g_prog_skinned, "uEyePos"), eye_pos.x, eye_pos.y, eye_pos.z);
-        glUniform3f(glGetUniformLocation(g_prog_skinned, "uLightPos"), key_light.x, key_light.y, key_light.z);
-        glUniform1f(glGetUniformLocation(g_prog_skinned, "uCheekGlow"), cp.cheek_glow);
-        glUniform1f(glGetUniformLocation(g_prog_skinned, "uIronTailGlow"), cp.iron_tail_glow);
-        glUniform1f(glGetUniformLocation(g_prog_skinned, "uSummonFlash"), cp.summon_flash);
-        glUniform3f(glGetUniformLocation(g_prog_skinned, "uTouchGlowPos"),
-                    g_state.touch_glow_pos.x, g_state.touch_glow_pos.y, g_state.touch_glow_pos.z);
-        glUniform1f(glGetUniformLocation(g_prog_skinned, "uTouchGlowStr"), g_state.touch_glow_str);
-        glUniform1i(glGetUniformLocation(g_prog_skinned, "uIsSpiritBeast"), (mslot == 2) ? 1 : 0);
-        glUniform1i(glGetUniformLocation(g_prog_skinned, "uAlbedoTex"), 0);
+        if (mdl.ready && g_prog_skinned != 0 && cp.summon_scale > 0.025f) {
+            float m_char[16];
+            build_char_world_matrix(m_char, cp.summon_scale);
 
-        GLint uMatSlotLoc = glGetUniformLocation(g_prog_skinned, "uMatSlot");
-        GLint uTileOffLoc = glGetUniformLocation(g_prog_skinned, "uTileOffset");
+            glUseProgram(g_prog_skinned);
+            glUniformMatrix4fv(glGetUniformLocation(g_prog_skinned, "uVP"), 1, GL_FALSE, vp);
+            glUniformMatrix4fv(glGetUniformLocation(g_prog_skinned, "uModel"), 1, GL_FALSE, m_char);
+            glUniformMatrix4fv(glGetUniformLocation(g_prog_skinned, "uBoneMats"), mdl.num_bones, GL_FALSE, g_state.gpu_bone_mats);
+            glUniform3f(glGetUniformLocation(g_prog_skinned, "uEyePos"), eye_pos.x, eye_pos.y, eye_pos.z);
+            glUniform3f(glGetUniformLocation(g_prog_skinned, "uLightPos"), key_light.x, key_light.y, key_light.z);
+            glUniform1f(glGetUniformLocation(g_prog_skinned, "uCheekGlow"), cp.cheek_glow);
+            glUniform1f(glGetUniformLocation(g_prog_skinned, "uIronTailGlow"), cp.iron_tail_glow);
+            glUniform1f(glGetUniformLocation(g_prog_skinned, "uSummonFlash"), cp.summon_flash);
+            glUniform3f(glGetUniformLocation(g_prog_skinned, "uTouchGlowPos"),
+                        g_state.touch_glow_pos.x, g_state.touch_glow_pos.y, g_state.touch_glow_pos.z);
+            glUniform1f(glGetUniformLocation(g_prog_skinned, "uTouchGlowStr"), g_state.touch_glow_str);
+            glUniform1i(glGetUniformLocation(g_prog_skinned, "uIsSpiritBeast"), (mslot == 2) ? 1 : 0);
+            glUniform1f(glGetUniformLocation(g_prog_skinned, "uHitFlash"), 0.0f);
+            glUniform4f(glGetUniformLocation(g_prog_skinned, "uAuraRim"), 0.0f, 0.0f, 0.0f, 0.0f);
+            glUniform1f(glGetUniformLocation(g_prog_skinned, "uDynLightStr"), 0.0f);
+            glUniform1i(glGetUniformLocation(g_prog_skinned, "uImpactInvert"), 0);
+            glUniform1i(glGetUniformLocation(g_prog_skinned, "uAlbedoTex"), 0);
 
-        // Decode Eye (2x4), Mouth (2x4), Cheek (1x4) UV tile shifts!
-        auto eye_uv = [&](int t) -> Vec3 {
-            int col = (t >= 4) ? 1 : 0;
-            int row = (t >= 4) ? (t - 4) : t;
-            return {col * 0.5f, row * 0.25f, 0.0f};
-        };
-        auto mouth_uv = [&](int t) -> Vec3 {
-            int col = (t >= 4) ? 1 : 0;
-            int row = (t >= 4) ? (t - 4) : t;
-            return {col * 0.5f, row * 0.25f, 0.0f};
-        };
-        Vec3 e_off = eye_uv(cp.eye_tile);
-        Vec3 m_off = mouth_uv(cp.mouth_tile);
-        // Lock cheek atlas strictly to Row 0 (CHEEK_RED_NORMAL = 0.0) so red cheeks NEVER turn yellow/orange!
-        const float c_off_y = 0.0f;
+            GLint uMatSlotLoc = glGetUniformLocation(g_prog_skinned, "uMatSlot");
+            GLint uTileOffLoc = glGetUniformLocation(g_prog_skinned, "uTileOffset");
 
-        bool use_shiny = (g_state.current_form == 2);
-        glActiveTexture(GL_TEXTURE0);
+            Vec3 e_off = eye_uv(cp.eye_tile);
+            Vec3 m_off = mouth_uv(cp.mouth_tile);
+            const float c_off_y = 0.0f;
 
-        for (int si = 0; si < mdl.num_submeshes; ++si) {
-            const SubmeshGL& sm = mdl.submeshes[si];
-            if (!sm.vao || sm.index_count <= 0) continue;
+            bool use_shiny = (g_state.current_form == 2);
+            glActiveTexture(GL_TEXTURE0);
 
-            GLuint tex_id = 0;
-            float du = 0.0f, dv = 0.0f;
-            if (mslot == 2) {
-                tex_id = g_char_textures[9];
-            } else if (sm.mat_slot == 0) {
-                tex_id = g_char_textures[use_shiny ? 5 : 0];
-            } else if (sm.mat_slot == 1) {
-                tex_id = g_char_textures[use_shiny ? 6 : 1];
-                dv = c_off_y;
-            } else if (sm.mat_slot == 2) {
-                tex_id = g_char_textures[use_shiny ? 7 : 2];
-                du = m_off.x; dv = m_off.y;
-            } else if (sm.mat_slot == 3) {
-                tex_id = g_char_textures[use_shiny ? 8 : 3];
-                du = e_off.x; dv = e_off.y;
+            for (int si = 0; si < mdl.num_submeshes; ++si) {
+                const SubmeshGL& sm = mdl.submeshes[si];
+                if (!sm.vao || sm.index_count <= 0) continue;
+
+                GLuint tex_id = 0;
+                float du = 0.0f, dv = 0.0f;
+                if (mslot == 2) {
+                    tex_id = g_char_textures[9];
+                } else if (sm.mat_slot == 0) {
+                    tex_id = g_char_textures[use_shiny ? 5 : 0];
+                } else if (sm.mat_slot == 1) {
+                    tex_id = g_char_textures[use_shiny ? 6 : 1];
+                    dv = c_off_y;
+                } else if (sm.mat_slot == 2) {
+                    tex_id = g_char_textures[use_shiny ? 7 : 2];
+                    du = m_off.x; dv = m_off.y;
+                } else if (sm.mat_slot == 3) {
+                    tex_id = g_char_textures[use_shiny ? 8 : 3];
+                    du = e_off.x; dv = e_off.y;
+                }
+
+                glBindTexture(GL_TEXTURE_2D, tex_id);
+                glUniform1i(uMatSlotLoc, (mslot == 2) ? 0 : (int)sm.mat_slot);
+                glUniform2f(uTileOffLoc, du, dv);
+                glBindVertexArray(sm.vao);
+                glDrawElements(GL_TRIANGLES, sm.index_count, GL_UNSIGNED_SHORT, nullptr);
             }
-
-            glBindTexture(GL_TEXTURE_2D, tex_id);
-            glUniform1i(uMatSlotLoc, (mslot == 2) ? 0 : (int)sm.mat_slot);
-            glUniform2f(uTileOffLoc, du, dv);
-            glBindVertexArray(sm.vao);
-            glDrawElements(GL_TRIANGLES, sm.index_count, GL_UNSIGNED_SHORT, nullptr);
         }
-    }
-
-    // PASS A2: Opaque 37-Bone Skinned Enemy Boss Charizard (Normal Orange or Shiny Black!)
-    if (g_state.battle_active && g_models[3].ready && g_prog_skinned != 0 &&
-        g_state.enemy_eval_pose.summon_scale > 0.02f) {
-        const SkinnedModel& emdl = g_models[3];
-        const CharPose& ecp = g_state.enemy_eval_pose;
-        float m_enemy[16];
-        build_enemy_world_matrix(m_enemy, ecp.summon_scale);
-
+    } else if (g_prog_skinned != 0) {
+        // Symmetric 2-Combatant Next-Gen Battle Rendering (Player [0] & Opponent [1], All 5 Official Species!)
         glUseProgram(g_prog_skinned);
         glUniformMatrix4fv(glGetUniformLocation(g_prog_skinned, "uVP"), 1, GL_FALSE, vp);
-        glUniformMatrix4fv(glGetUniformLocation(g_prog_skinned, "uModel"), 1, GL_FALSE, m_enemy);
-        glUniformMatrix4fv(glGetUniformLocation(g_prog_skinned, "uBoneMats"), emdl.num_bones, GL_FALSE, g_state.enemy_gpu_bone_mats);
         glUniform3f(glGetUniformLocation(g_prog_skinned, "uEyePos"), eye_pos.x, eye_pos.y, eye_pos.z);
         glUniform3f(glGetUniformLocation(g_prog_skinned, "uLightPos"), key_light.x, key_light.y, key_light.z);
-        glUniform1f(glGetUniformLocation(g_prog_skinned, "uCheekGlow"), 0.0f);
-        glUniform1f(glGetUniformLocation(g_prog_skinned, "uIronTailGlow"), 0.0f);
-        glUniform1f(glGetUniformLocation(g_prog_skinned, "uSummonFlash"), ecp.summon_flash);
         glUniform3f(glGetUniformLocation(g_prog_skinned, "uTouchGlowPos"), 0.0f, 0.0f, 0.0f);
         glUniform1f(glGetUniformLocation(g_prog_skinned, "uTouchGlowStr"), 0.0f);
-        glUniform1i(glGetUniformLocation(g_prog_skinned, "uIsSpiritBeast"), 2); // 2 = Boss Charizard shader branch!
+        glUniform3f(glGetUniformLocation(g_prog_skinned, "uDynLightPos"),
+                    g_state.battle_dyn_light_pos.x, g_state.battle_dyn_light_pos.y, g_state.battle_dyn_light_pos.z);
+        glUniform3f(glGetUniformLocation(g_prog_skinned, "uDynLightCol"),
+                    g_state.battle_dyn_light_col.x, g_state.battle_dyn_light_col.y, g_state.battle_dyn_light_col.z);
+        glUniform1f(glGetUniformLocation(g_prog_skinned, "uDynLightStr"), g_state.battle_dyn_light_str);
+        glUniform1i(glGetUniformLocation(g_prog_skinned, "uImpactInvert"), (g_state.battle_impact_frames > 0) ? 1 : 0);
         glUniform1i(glGetUniformLocation(g_prog_skinned, "uAlbedoTex"), 0);
 
+        GLint uModelLoc   = glGetUniformLocation(g_prog_skinned, "uModel");
+        GLint uBonesLoc   = glGetUniformLocation(g_prog_skinned, "uBoneMats");
         GLint uMatSlotLoc = glGetUniformLocation(g_prog_skinned, "uMatSlot");
         GLint uTileOffLoc = glGetUniformLocation(g_prog_skinned, "uTileOffset");
-        bool eshiny = g_state.enemy_is_shiny;
-        float eye_row_v = clampf((float)ecp.eye_tile * 0.25f, 0.0f, 0.75f);
+        GLint uBeastLoc   = glGetUniformLocation(g_prog_skinned, "uIsSpiritBeast");
+        GLint uHitFlLoc   = glGetUniformLocation(g_prog_skinned, "uHitFlash");
+        GLint uAuraLoc    = glGetUniformLocation(g_prog_skinned, "uAuraRim");
+        GLint uCheekLoc   = glGetUniformLocation(g_prog_skinned, "uCheekGlow");
+        GLint uIronLoc    = glGetUniformLocation(g_prog_skinned, "uIronTailGlow");
+        GLint uSumFlLoc   = glGetUniformLocation(g_prog_skinned, "uSummonFlash");
 
         glActiveTexture(GL_TEXTURE0);
-        for (int si = 0; si < emdl.num_submeshes; ++si) {
-            const SubmeshGL& sm = emdl.submeshes[si];
-            if (!sm.vao || sm.index_count <= 0) continue;
-            GLuint tex_id = 0;
-            float dv = 0.0f;
-            if (sm.mat_slot == 0)      tex_id = g_char_textures[eshiny ? 13 : 10]; // BodyA1
-            else if (sm.mat_slot == 1) tex_id = g_char_textures[eshiny ? 14 : 11]; // BodyB1
-            else                       { tex_id = g_char_textures[eshiny ? 15 : 12]; dv = eye_row_v; } // Eye1
-            glBindTexture(GL_TEXTURE_2D, tex_id);
-            glUniform1i(uMatSlotLoc, (int)sm.mat_slot);
-            glUniform2f(uTileOffLoc, 0.0f, dv);
-            glBindVertexArray(sm.vao);
-            glDrawElements(GL_TRIANGLES, sm.index_count, GL_UNSIGNED_SHORT, nullptr);
+
+        for (int side = 0; side < 2; ++side) {
+            const AppState::BattleCombatant& cb = g_state.combatants[side];
+            if (cb.summon_scale <= 0.02f) continue;
+            int cmslot = get_combatant_model_slot(cb);
+            const SkinnedModel& cmdl = g_models[cmslot];
+            if (!cmdl.ready) continue;
+
+            float m_cb[16];
+            if (side == 0 && cb.species == BSPEC_PIKACHU) {
+                build_char_world_matrix(m_cb, g_state.eval_pose.summon_scale * cb.summon_scale);
+            } else {
+                build_combatant_world_matrix(side, m_cb);
+            }
+            glUniformMatrix4fv(uModelLoc, 1, GL_FALSE, m_cb);
+
+            float hf = clampf(cb.hit_flash_rem / 0.15f, 0.0f, 1.0f);
+            glUniform1f(uHitFlLoc, hf);
+
+            Vec3 rim_c = cb.aura_rim_col;
+            float rim_s = cb.aura_rim_str;
+            if (rim_s < 0.35f && cb.hp > 0.01f) {
+                if (cb.status == BSTATUS_FRZ)      { rim_c = {0.42f, 0.90f, 1.00f}; rim_s = 0.78f; }
+                else if (cb.status == BSTATUS_BRN) { rim_c = {1.00f, 0.35f, 0.06f}; rim_s = 0.55f + 0.20f * sinf(g_state.real_time * 10.0f); }
+                else if (cb.status == BSTATUS_PAR) { rim_c = {1.00f, 0.86f, 0.18f}; rim_s = 0.50f + 0.25f * sinf(g_state.real_time * 18.0f); }
+                else if (cb.status == BSTATUS_PSN) { rim_c = {0.76f, 0.20f, 1.00f}; rim_s = 0.58f + 0.18f * sinf(g_state.real_time * 7.0f); }
+            }
+            glUniform4f(uAuraLoc, rim_c.x, rim_c.y, rim_c.z, rim_s);
+            glUniform1f(uSumFlLoc, (g_state.battle_phase == BPHASE_INTRO && g_state.battle_timer < 0.35f)
+                                   ? (1.0f - g_state.battle_timer / 0.35f) * 0.75f : 0.0f);
+
+            if (cb.species == BSPEC_PIKACHU) {
+                const float* bmats = (side == 0) ? g_state.gpu_bone_mats : cb.gpu_bone_mats;
+                glUniformMatrix4fv(uBonesLoc, cmdl.num_bones, GL_FALSE, bmats);
+                glUniform1i(uBeastLoc, 0);
+                bool casting_iron = ((g_state.battle_phase == BPHASE_FIRST_ATTACK || g_state.battle_phase == BPHASE_SECOND_ATTACK) &&
+                                     g_state.cur_attacker_side == side && g_state.cur_cast_move == UMOVE_IRON_TAIL);
+                glUniform1f(uCheekLoc, (side == 0) ? g_state.eval_pose.cheek_glow : 0.35f);
+                glUniform1f(uIronLoc, casting_iron ? 1.0f : 0.0f);
+
+                int e_tile = (side == 0) ? ((cb.hit_flash_rem > 0.01f) ? EYE_WINCE : g_state.eval_pose.eye_tile) : cb.eye_row;
+                int m_tile = (side == 0) ? g_state.eval_pose.mouth_tile : MOUTH_OPEN_SMILE;
+                Vec3 e_off = eye_uv(e_tile);
+                Vec3 m_off = mouth_uv(m_tile);
+                bool p_shiny = cb.is_shiny;
+
+                for (int si = 0; si < cmdl.num_submeshes; ++si) {
+                    const SubmeshGL& sm = cmdl.submeshes[si];
+                    if (!sm.vao || sm.index_count <= 0) continue;
+                    GLuint tex_id = 0;
+                    float du = 0.0f, dv = 0.0f;
+                    if (sm.mat_slot == 0)      tex_id = g_char_textures[p_shiny ? 5 : 0];
+                    else if (sm.mat_slot == 1) tex_id = g_char_textures[p_shiny ? 6 : 1];
+                    else if (sm.mat_slot == 2) { tex_id = g_char_textures[p_shiny ? 7 : 2]; du = m_off.x; dv = m_off.y; }
+                    else if (sm.mat_slot == 3) { tex_id = g_char_textures[p_shiny ? 8 : 3]; du = e_off.x; dv = e_off.y; }
+                    glBindTexture(GL_TEXTURE_2D, tex_id);
+                    glUniform1i(uMatSlotLoc, (int)sm.mat_slot);
+                    glUniform2f(uTileOffLoc, du, dv);
+                    glBindVertexArray(sm.vao);
+                    glDrawElements(GL_TRIANGLES, sm.index_count, GL_UNSIGNED_SHORT, nullptr);
+                }
+            } else if (cmdl.has_pkma) {
+                glUniformMatrix4fv(uBonesLoc, cmdl.num_bones, GL_FALSE, cb.gpu_bone_mats);
+                glUniform1i(uBeastLoc, 3);
+                glUniform1f(uCheekLoc, 0.0f);
+                glUniform1f(uIronLoc, 0.0f);
+
+                int tex_slot = cb.is_shiny ? kSpeciesTable[cb.species].tex_shiny_slot
+                                           : kSpeciesTable[cb.species].tex_norm_slot;
+                glBindTexture(GL_TEXTURE_2D, g_char_textures[tex_slot]);
+
+                for (int si = 0; si < cmdl.num_submeshes; ++si) {
+                    const SubmeshGL& sm = cmdl.submeshes[si];
+                    if (!sm.vao || sm.index_count <= 0) continue;
+                    if (sm.mat_slot == 4 && cb.eye_row >= 2) continue; // Hide Iris pupil when eyelids closed!
+                    float dv = (sm.mat_slot == 3) ? ((float)cb.eye_row * cmdl.pkma_eye_step_v) : 0.0f;
+                    if (sm.mat_slot == 4) {
+                        glEnable(GL_POLYGON_OFFSET_FILL);
+                        glPolygonOffset(-1.0f, -1.0f);
+                    }
+                    glUniform1i(uMatSlotLoc, (int)sm.mat_slot);
+                    glUniform2f(uTileOffLoc, 0.0f, dv);
+                    glBindVertexArray(sm.vao);
+                    glDrawElements(GL_TRIANGLES, sm.index_count, GL_UNSIGNED_SHORT, nullptr);
+                    if (sm.mat_slot == 4) {
+                        glDisable(GL_POLYGON_OFFSET_FILL);
+                    }
+                }
+            } else {
+                glUniformMatrix4fv(uBonesLoc, cmdl.num_bones, GL_FALSE, cb.gpu_bone_mats);
+                glUniform1i(uBeastLoc, 2);
+                glUniform1f(uCheekLoc, 0.0f);
+                glUniform1f(uIronLoc, 0.0f);
+                for (int si = 0; si < cmdl.num_submeshes; ++si) {
+                    const SubmeshGL& sm = cmdl.submeshes[si];
+                    if (!sm.vao || sm.index_count <= 0) continue;
+                    GLuint tex_id = (sm.mat_slot == 0) ? g_char_textures[cb.is_shiny ? 13 : 10]
+                                  : ((sm.mat_slot == 1) ? g_char_textures[cb.is_shiny ? 14 : 11]
+                                                        : g_char_textures[cb.is_shiny ? 15 : 12]);
+                    float dv = (sm.mat_slot == 3) ? clampf((float)cb.eye_row * 0.25f, 0.0f, 0.75f) : 0.0f;
+                    glBindTexture(GL_TEXTURE_2D, tex_id);
+                    glUniform1i(uMatSlotLoc, (int)sm.mat_slot);
+                    glUniform2f(uTileOffLoc, 0.0f, dv);
+                    glBindVertexArray(sm.vao);
+                    glDrawElements(GL_TRIANGLES, sm.index_count, GL_UNSIGNED_SHORT, nullptr);
+                }
+            }
         }
     }
 
@@ -10888,7 +13025,7 @@ static void render_viewport_scene(int eye_idx, int vp_x, int vp_y, int vp_w, int
         }
 
         // Action 22: 3 Orbiting Golden Dizzy Stars above Pikachu's Head!
-        if (g_state.current_anim == 21) {
+        if (!g_state.battle_active && g_state.current_anim == 21) {
             glUniform1i(uPMode, 2);
             glUniform4f(uColA, 1.0f, 0.88f, 0.24f, 1.0f);
             glUniform4f(uColB, 1.0f, 0.98f, 0.82f, 1.0f);
@@ -11075,7 +13212,7 @@ static void render_viewport_scene(int eye_idx, int vp_x, int vp_y, int vp_w, int
             glDrawElements(GL_TRIANGLES, g_joint_sphere_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
         }
 
-        if (g_state.current_anim == 9) { // Volt Tackle Golden Shield!
+        if (!g_state.battle_active && g_state.current_anim == 9) { // Volt Tackle Golden Shield!
             float mt[16], ms[16], mm[16], mmvp[16];
             mat4_translate(mt, g_state.zone_belly.x, g_state.zone_belly.y, g_state.zone_belly.z);
             float r = 0.17f * (g_state.char_scale / 0.54f);
@@ -11114,104 +13251,599 @@ static void render_viewport_scene(int eye_idx, int vp_x, int vp_y, int vp_w, int
             glDrawElements(GL_TRIANGLES, g_joint_sphere_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
         }
 
-        // 2B. Boss Charizard Permanent 3D Tail Flame & Elemental Battle Attack VFX!
+        // ====================================================================
+        // 2B. Next-Gen Console-Grade Battle Arena, Decals, 6 Flagship 3-Stage
+        //     Ultimates, 4 Physical 3D Status Ailments & Floating HP Gauges!
+        // ====================================================================
         if (g_state.battle_active) {
-            // Iconic flickering 3D Charizard Tail Flame anchored 1:1 on EndTail3!
-            if (g_state.enemy_eval_pose.summon_scale > 0.10f && g_state.battle_phase != BPHASE_VICTORY) {
-                float fire_boost = (g_state.battle_phase == BPHASE_ENEMY_TURN &&
-                                    (g_state.battle_enemy_move == EMOVE_FLAMETHROWER || g_state.battle_enemy_move == EMOVE_FIRE_BLAST))
-                                 ? 1.85f : 1.0f;
-                float flk = 1.0f + 0.18f * sinf(g_state.real_time * 28.0f);
-                float fr  = 0.058f * fire_boost * flk * (g_state.enemy_scale / 0.48f);
-                Vec3  tp  = g_state.enemy_tail_tip_world;
-                float mt[16], ms[16], mm[16], mmvp[16];
-                // Outer blazing orange-crimson flame
-                mat4_translate(mt, tp.x, tp.y + fr * 0.65f, tp.z);
-                mat4_scale(ms, fr, fr * 1.75f, fr);
-                mat4_mul(mm, mt, ms);
-                mat4_mul(mmvp, vp, mm);
-                glUniformMatrix4fv(uPMVP, 1, GL_FALSE, mmvp);
-                glUniformMatrix4fv(uPModel, 1, GL_FALSE, mm);
-                glUniform4f(uColA, 1.00f, 0.34f, 0.05f, 0.88f);
-                glUniform4f(uColB, 1.00f, 0.82f, 0.18f, 0.88f);
-                glDrawElements(GL_TRIANGLES, g_joint_sphere_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
-                // Inner white-yellow solar core
-                mat4_translate(mt, tp.x, tp.y + fr * 0.35f, tp.z);
-                mat4_scale(ms, fr * 0.55f, fr * 0.95f, fr * 0.55f);
-                mat4_mul(mm, mt, ms);
-                mat4_mul(mmvp, vp, mm);
-                glUniformMatrix4fv(uPMVP, 1, GL_FALSE, mmvp);
-                glUniformMatrix4fv(uPModel, 1, GL_FALSE, mm);
-                glUniform4f(uColA, 1.00f, 0.96f, 0.68f, 0.96f);
-                glUniform4f(uColB, 1.00f, 1.00f, 1.00f, 0.96f);
-                glDrawElements(GL_TRIANGLES, g_joint_sphere_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
+            if (g_prog_battle_vfx != 0) {
+                glUseProgram(g_prog_battle_vfx);
+                GLint uVVP    = glGetUniformLocation(g_prog_battle_vfx, "uVP");
+                GLint uVModel = glGetUniformLocation(g_prog_battle_vfx, "uModel");
+                GLint uVInst  = glGetUniformLocation(g_prog_battle_vfx, "uUseInstancing");
+                GLint uVMode  = glGetUniformLocation(g_prog_battle_vfx, "uVfxMode");
+                GLint uVParA  = glGetUniformLocation(g_prog_battle_vfx, "uParamA");
+                GLint uVColA  = glGetUniformLocation(g_prog_battle_vfx, "uColorA");
+                GLint uVColB  = glGetUniformLocation(g_prog_battle_vfx, "uColorB");
+                GLint uVEye   = glGetUniformLocation(g_prog_battle_vfx, "uEyePos");
+                GLint uVTime  = glGetUniformLocation(g_prog_battle_vfx, "uTime");
+
+                glUniformMatrix4fv(uVVP, 1, GL_FALSE, vp);
+                glUniform1i(uVInst, 0);
+                glUniform3f(uVEye, eye_pos.x, eye_pos.y, eye_pos.z);
+                glUniform1f(uVTime, g_state.battle_sim_time);
+
+                auto draw_horiz_quad = [&](Vec3 pos, float yaw_rad, float sx, float sz) {
+                    float mt[16], my[16], mx[16], ms[16], t0[16], t1[16], mm[16];
+                    mat4_translate(mt, pos.x, pos.y, pos.z);
+                    mat4_rotate_y(my, yaw_rad);
+                    mat4_rotate_x(mx, -PI_F * 0.5f);
+                    mat4_scale(ms, sx, sz, 1.0f);
+                    mat4_mul(t0, mt, my);
+                    mat4_mul(t1, t0, mx);
+                    mat4_mul(mm, t1, ms);
+                    glUniformMatrix4fv(uVModel, 1, GL_FALSE, mm);
+                    glBindVertexArray(g_quad_mesh.vao);
+                    glDrawElements(GL_TRIANGLES, g_quad_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
+                };
+
+                auto draw_seg_vfx = [&](const MeshGL& mesh, Vec3 a, Vec3 b, float rx, float rz, float spin_y) {
+                    if (mesh.vao == 0) return;
+                    float m_seg[16], m_ry[16], m_sc[16], m_t0[16], m_out[16];
+                    float len = mat4_from_segment(m_seg, a, b);
+                    if (len < 1e-4f) return;
+                    mat4_rotate_y(m_ry, spin_y);
+                    mat4_scale(m_sc, rx, len, rz);
+                    mat4_mul(m_t0, m_seg, m_ry);
+                    mat4_mul(m_out, m_t0, m_sc);
+                    glUniformMatrix4fv(uVModel, 1, GL_FALSE, m_out);
+                    glBindVertexArray(mesh.vao);
+                    glDrawElements(GL_TRIANGLES, mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
+                };
+
+                auto draw_sphere_vfx = [&](const MeshGL& mesh, Vec3 pos, float rx, float ry, float rz, float spin_y) {
+                    if (mesh.vao == 0) return;
+                    float mt[16], my[16], ms[16], t0[16], mm[16];
+                    mat4_translate(mt, pos.x, pos.y, pos.z);
+                    mat4_rotate_y(my, spin_y);
+                    mat4_scale(ms, rx, ry, rz);
+                    mat4_mul(t0, mt, my);
+                    mat4_mul(mm, t0, ms);
+                    glUniformMatrix4fv(uVModel, 1, GL_FALSE, mm);
+                    glBindVertexArray(mesh.vao);
+                    glDrawElements(GL_TRIANGLES, mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
+                };
+
+                // B1. Translucent Holographic Battle Arena Boundary Energy Ring (Preserves Pure Black AR Passthrough!)
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                {
+                    Vec3 arena_c = v3_lerp(g_state.combatants[0].home_pos, g_state.combatants[1].home_pos, 0.5f);
+                    arena_c.y = g_state.battle_ground_y + 0.002f;
+                    float ayaw = atan2f(g_state.battle_fwd.x, g_state.battle_fwd.z);
+                    glUniform1i(uVMode, 0);
+                    glUniform4f(uVParA, 0.68f, 0.0f, 0.0f, 0.0f);
+                    glUniform4f(uVColA, 0.22f, 0.86f, 1.00f, 1.0f);
+                    glUniform4f(uVColB, 1.00f, 0.86f, 0.32f, 1.0f);
+                    draw_horiz_quad(arena_c, ayaw, 1.85f, 2.25f);
+                }
+
+                // B2. 5 Signature 3s-Fading Ground Decals ('大' Magma Brand, Puddle, Lightning Cracks, Leaf Halo, Crater)
+                for (int di = 0; di < MAX_DECALS; ++di) {
+                    const BattleGroundDecal& dc = g_state.battle_decals[di];
+                    if (!dc.active) continue;
+                    float fade = 1.0f - smoothstepf(0.50f, 1.0f, dc.life / fmaxf(0.1f, dc.max_life));
+                    if (dc.kind == 10 || dc.kind == 12 || dc.kind == 13) {
+                        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+                    } else {
+                        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                    }
+                    glUniform1i(uVMode, dc.kind);
+                    glUniform4f(uVParA, fade, dc.life, (float)di * 1.7f, 0.0f);
+                    draw_horiz_quad(dc.pos, dc.yaw, dc.radius * 2.0f, dc.radius * 2.0f);
+                }
+
+                // B3. Active 6 Flagship 3-Stage Skill Shaders & GPU-Instanced / Midpoint-Displacement Meshes!
+                if (g_state.battle_phase == BPHASE_FIRST_ATTACK || g_state.battle_phase == BPHASE_SECOND_ATTACK) {
+                    int atk_s = g_state.cur_attacker_side;
+                    int def_s = g_state.cur_defender_side;
+                    const AppState::BattleCombatant& atk = g_state.combatants[atk_s];
+                    const AppState::BattleCombatant& def = g_state.combatants[def_s];
+                    float t   = g_state.battle_timer;
+                    int   mv  = g_state.cur_cast_move;
+
+                    Vec3 atk_mouth  = atk.mouth_world;
+                    Vec3 atk_ground = atk.ground_world;
+                    Vec3 def_hit    = def.hit_world;
+                    Vec3 def_ground = def.ground_world;
+                    Vec3 beam_vec   = v3_sub(def_hit, atk_mouth);
+                    float beam_len  = fmaxf(0.25f, v3_len(beam_vec));
+                    Vec3 beam_dir   = v3_scale(beam_vec, 1.0f / beam_len);
+                    Vec3 ref_u      = (fabsf(beam_dir.y) < 0.90f) ? Vec3{0.0f, 1.0f, 0.0f} : Vec3{1.0f, 0.0f, 0.0f};
+                    Vec3 wall_right = v3_norm(v3_cross(beam_dir, ref_u));
+                    Vec3 wall_up    = v3_norm(v3_cross(wall_right, beam_dir));
+
+                    glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+
+                    switch (mv) {
+                        case UMOVE_FIRE_BLAST: {
+                            Vec3 burst_pt = v3_sub(def_hit, v3_scale(beam_dir, fminf(0.55f, beam_len * 0.42f)));
+                            if (t < 0.35f) {
+                                // Stage 1 (0.00-0.35s): Multi-Layer FBM Solar Plasma Orb condensing & shooting forward!
+                                float u = t / 0.35f;
+                                Vec3 orb_p = (u < 0.45f) ? atk_mouth : v3_lerp(atk_mouth, burst_pt, (u - 0.45f) / 0.55f);
+                                float rad  = 0.045f + 0.115f * smoothstepf(0.0f, 0.55f, u);
+                                glUniform1i(uVMode, 1);
+                                glUniform4f(uVParA, 0.98f, u, 0.0f, 0.0f);
+                                draw_sphere_vfx(g_sphere_mesh, orb_p, rad, rad, rad, t * 8.0f);
+                            } else if (t < 0.95f) {
+                                // Stage 2 (0.35-0.95s): 5-Pillar 3D Kanji '大' Spinning Flame Wall Slamming Target!
+                                float u = (t - 0.35f) / 0.60f;
+                                Vec3 wc = v3_lerp(burst_pt, def_hit, smoothstepf(0.0f, 0.88f, u));
+                                float spin = (1.0f - smoothstepf(0.0f, 0.92f, u)) * 2.0f * PI_F;
+                                float cs = cosf(spin), ss = sinf(spin);
+                                float S = 0.38f * smoothstepf(0.0f, 0.22f, u);
+                                auto kanji_pt = [&](float kx, float ky) -> Vec3 {
+                                    float rx = kx * cs - ky * ss;
+                                    float ry = kx * ss + ky * cs;
+                                    return v3_add(wc, v3_add(v3_scale(wall_right, rx * S), v3_scale(wall_up, ry * S)));
+                                };
+                                const float strokes[5][4] = {
+                                    {-0.76f,  0.18f,  0.76f,  0.18f}, // 1. Horizontal bar '一'
+                                    { 0.00f,  0.82f, -0.14f,  0.06f}, // 2. Upper center sweep '丿'
+                                    {-0.14f,  0.06f, -0.74f, -0.78f}, // 3. Lower-left sweep
+                                    {-0.02f,  0.18f,  0.34f, -0.30f}, // 4. Upper-right sweep '捺'
+                                    { 0.34f, -0.30f,  0.78f, -0.78f}  // 5. Lower-right sweep
+                                };
+                                glUniform1i(uVMode, 1);
+                                for (int si = 0; si < 5; ++si) {
+                                    Vec3 pA = kanji_pt(strokes[si][0], strokes[si][1]);
+                                    Vec3 pB = kanji_pt(strokes[si][2], strokes[si][3]);
+                                    glUniform4f(uVParA, 0.98f, u, (float)si * 1.3f, 1.0f);
+                                    draw_seg_vfx(g_cyl_mesh, pA, pB, 0.048f, 0.048f, t * 6.0f);
+                                    glUniform4f(uVParA, 0.96f, u, (float)si * 1.3f, 0.0f);
+                                    draw_sphere_vfx(g_sphere_mesh, pA, 0.052f, 0.052f, 0.052f, 0.0f);
+                                    draw_sphere_vfx(g_sphere_mesh, pB, 0.052f, 0.052f, 0.052f, 0.0f);
+                                }
+                            } else {
+                                // Stage 3 (0.95-1.58s): Searing Solar Blast Dome + 150 Embers + '大' Ground Brand!
+                                float st = clampf((t - 0.95f) / 0.55f, 0.0f, 1.0f);
+                                float rad = 0.14f + st * 0.48f;
+                                glUniform1i(uVMode, 1);
+                                glUniform4f(uVParA, (1.0f - st) * 0.92f, st, 3.1f, 0.0f);
+                                draw_sphere_vfx(g_sphere_mesh, def_hit, rad, rad, rad, t * 5.0f);
+                            }
+                            break;
+                        }
+
+                        case UMOVE_HYDRO_PUMP: {
+                            if (t < 0.30f) {
+                                // Stage 1 (0.00-0.30s): High-Speed Inward-Contracting Cyan Water Pressure Rings!
+                                float u = t / 0.30f;
+                                glUniform1i(uVMode, 2);
+                                for (int r = 0; r < 3; ++r) {
+                                    float ph = fmodf(u * 2.2f + r * 0.33f, 1.0f);
+                                    float rad = 0.24f * (1.0f - ph) + 0.03f;
+                                    Vec3 rp = v3_add(atk_mouth, v3_scale(beam_dir, 0.04f + r * 0.045f));
+                                    glUniform4f(uVParA, sinf(ph * PI_F) * 0.92f, ph, (float)r, 0.0f);
+                                    draw_seg_vfx(g_cyl_mesh, rp, v3_add(rp, v3_scale(beam_dir, 0.018f)), rad, rad, t * 10.0f);
+                                }
+                            } else if (t < 1.10f) {
+                                // Stage 2 (0.30-1.10s): Fresnel Water Core + 2 Counter-Rotating Voronoi Foam Spirals!
+                                float u   = (t - 0.30f) / 0.80f;
+                                float ext = clampf((t - 0.30f) / 0.14f, 0.0f, 1.0f);
+                                Vec3 tip  = v3_lerp(atk_mouth, def_hit, ext);
+                                float fade = 1.0f - smoothstepf(0.86f, 1.0f, u);
+                                float core_r = (0.068f + 0.010f * sinf(t * 42.0f));
+
+                                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                                glUniform1i(uVMode, 2);
+                                glUniform4f(uVParA, 0.94f * fade, u, 0.0f, 1.0f);
+                                draw_seg_vfx(g_cyl_mesh, atk_mouth, tip, core_r, core_r, t * 12.0f);
+
+                                glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+                                draw_sphere_vfx(g_sphere_mesh, tip, core_r * 1.65f, core_r * 1.65f, core_r * 1.65f, -t * 14.0f);
+
+                                // Twin Counter-Winding, Counter-Rotating Voronoi Foam Spirals!
+                                glUniform1i(uVMode, 3);
+                                glUniform4f(uVParA, 0.95f * fade, u, 1.0f, 0.0f);
+                                draw_seg_vfx(g_spiral_ribbon_mesh, atk_mouth, tip,  0.118f, 0.118f,  t * 16.0f);
+                                draw_seg_vfx(g_spiral_ribbon_mesh, atk_mouth, tip, -0.118f, 0.118f, -t * 16.0f);
+                            } else {
+                                // Stage 3 (1.10-1.65s): 3 Concentric Expanding Water Shockwave Rings!
+                                float st = clampf((t - 1.10f) / 0.52f, 0.0f, 1.0f);
+                                glUniform1i(uVMode, 2);
+                                for (int r = 0; r < 3; ++r) {
+                                    float ru = clampf((st - r * 0.14f) / 0.72f, 0.0f, 1.0f);
+                                    if (ru <= 0.01f || ru >= 0.99f) continue;
+                                    float rad = 0.10f + ru * 0.62f;
+                                    Vec3 rp = v3_add(def_ground, {0.0f, 0.02f + r * 0.03f, 0.0f});
+                                    glUniform4f(uVParA, (1.0f - ru) * 0.88f, ru, (float)r, 1.0f);
+                                    draw_seg_vfx(g_cyl_mesh, rp, v3_add(rp, {0.0f, 0.035f, 0.0f}), rad, rad, t * 6.0f);
+                                }
+                            }
+                            break;
+                        }
+
+                        case UMOVE_THUNDERBOLT: {
+                            if (t < 0.35f) {
+                                float u = t / 0.35f;
+                                float r = 0.06f + 0.08f * sinf(u * PI_F);
+                                glUniform1i(uVMode, 4);
+                                glUniform4f(uVParA, 0.85f * sinf(u * PI_F), u, 0.0f, 0.0f);
+                                draw_sphere_vfx(g_sphere_mesh, atk.hit_world, r, r, r, t * 20.0f);
+                            } else if (t < 1.10f) {
+                                // Stage 2 (0.35-1.10s): 30ms 3D Midpoint-Displacement Primary Bolt + 4 Forked Sub-Arcs!
+                                float u = (t - 0.35f) / 0.75f;
+                                float fade = 1.0f - smoothstepf(0.85f, 1.0f, u);
+                                float m_ident[16];
+                                mat4_identity(m_ident);
+                                glUniformMatrix4fv(uVModel, 1, GL_FALSE, m_ident);
+                                glUniform1i(uVMode, 4);
+                                for (int a = 0; a < 5; ++a) {
+                                    glUniform4f(uVParA, (a == 0 ? 1.0f : 0.85f) * fade, u, (float)a, 0.0f);
+                                    draw_dynamic_bolt_arc(g_state.thunder_arcs[a], eye_pos);
+                                }
+                                float flash_r = 0.14f + 0.04f * sinf(t * 65.0f);
+                                glUniform4f(uVParA, 0.90f * fade, u, 0.0f, 0.0f);
+                                draw_sphere_vfx(g_sphere_mesh, def_hit, flash_r, flash_r, flash_r, t * 30.0f);
+                            } else {
+                                // Stage 3 (1.10-1.62s): Expanding Sawtooth Electric Current Ring!
+                                float st = clampf((t - 1.10f) / 0.48f, 0.0f, 1.0f);
+                                float rad = 0.18f + st * 0.76f;
+                                glUniform1i(uVMode, 4);
+                                glUniform4f(uVParA, (1.0f - st) * 0.96f, st, 0.0f, 1.0f);
+                                draw_horiz_quad(v3_add(def_ground, {0.0f, 0.018f, 0.0f}), t * 3.0f, rad * 2.0f, rad * 2.0f);
+                            }
+                            break;
+                        }
+
+                        case UMOVE_LEAF_STORM: {
+                            if (t < 0.35f) {
+                                // Stage 1 (0.00-0.35s): Rising Emerald Wind-Pressure Vortex Rings!
+                                float u = t / 0.35f;
+                                glUniform1i(uVMode, 6);
+                                glUniform4f(uVColA, 0.10f, 0.94f, 0.44f, 1.0f);
+                                glUniform4f(uVColB, 0.86f, 1.00f, 0.76f, 1.0f);
+                                for (int r = 0; r < 3; ++r) {
+                                    float ry = u * 0.42f + r * 0.12f;
+                                    float rad = 0.22f + r * 0.08f + u * 0.12f;
+                                    Vec3 p0 = v3_add(atk_ground, {0.0f, ry, 0.0f});
+                                    glUniform4f(uVParA, sinf(u * PI_F) * 0.90f, u, (float)r, 0.0f);
+                                    draw_seg_vfx(g_spiral_ribbon_mesh, p0, v3_add(p0, {0.0f, 0.24f, 0.0f}), rad, rad, t * 14.0f + r * 2.1f);
+                                }
+                            } else {
+                                // Stage 2 & 3 (0.35-1.70s): Hardware GPU-Instanced 140 Glowing-Vein Diamond Razor Leaves!
+                                float fade = (t < 1.15f) ? 0.98f : (1.0f - clampf((t - 1.15f) / 0.52f, 0.0f, 1.0f));
+                                if (g_state.leaf_inst_count > 0 && g_leaf_inst_mesh.vao != 0 && g_leaf_inst_vbo != 0) {
+                                    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                                    glBindBuffer(GL_ARRAY_BUFFER, g_leaf_inst_vbo);
+                                    glBufferSubData(GL_ARRAY_BUFFER, 0,
+                                                    g_state.leaf_inst_count * 16 * sizeof(float),
+                                                    g_state.leaf_inst_mats);
+                                    glBindBuffer(GL_ARRAY_BUFFER, 0);
+                                    glUniform1i(uVInst, 1);
+                                    glUniform1i(uVMode, 5);
+                                    glUniform4f(uVParA, fade, t, 0.0f, 0.0f);
+                                    glBindVertexArray(g_leaf_inst_mesh.vao);
+                                    glDrawElementsInstanced(GL_TRIANGLES, g_leaf_inst_mesh.index_count,
+                                                            GL_UNSIGNED_SHORT, nullptr, g_state.leaf_inst_count);
+                                    glUniform1i(uVInst, 0);
+                                }
+                                // 3 Translucent Emerald Wind-Blade Spiral Ribbons Wrapping the Funnel Tornado!
+                                if (t < 1.15f) {
+                                    glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+                                    float u = (t - 0.35f) / 0.80f;
+                                    Vec3 fc = v3_lerp(atk_ground, def_ground, smoothstepf(0.05f, 0.92f, u));
+                                    Vec3 ft = v3_add(fc, {0.0f, 0.88f, 0.0f});
+                                    glUniform1i(uVMode, 6);
+                                    glUniform4f(uVColA, 0.12f, 0.95f, 0.48f, 1.0f);
+                                    glUniform4f(uVColB, 0.88f, 1.00f, 0.80f, 1.0f);
+                                    for (int w = 0; w < 3; ++w) {
+                                        float rad = 0.28f + 0.14f * w;
+                                        glUniform4f(uVParA, 0.78f, u, (float)w, 0.0f);
+                                        draw_seg_vfx(g_spiral_ribbon_mesh, fc, ft, rad, rad, -t * 15.0f + w * (2.0f * PI_F / 3.0f));
+                                    }
+                                }
+                            }
+                            break;
+                        }
+
+                        case UMOVE_DRACO_METEOR: {
+                            // Stage 1 (0.00-0.45s): Ascending Crimson-Violet Dragon Soul Energy Orb!
+                            if (t < 0.45f) {
+                                float u = clampf(t / 0.38f, 0.0f, 1.0f);
+                                Vec3 soul_p = v3_lerp(atk_mouth, g_state.draco_rift_pos, u * u);
+                                glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+                                glUniform1i(uVMode, 8);
+                                glUniform4f(uVParA, (1.0f - smoothstepf(0.80f, 1.0f, u)) * 0.98f, u, 0.5f, 1.0f);
+                                draw_sphere_vfx(g_sphere_mesh, soul_p, 0.09f, 0.14f, 0.09f, t * 12.0f);
+                            }
+                            // Overhead Rotating Dark-Purple Dimensional Space Rift Vortex!
+                            if (g_state.draco_rift_scale > 0.01f) {
+                                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                                glUniform1i(uVMode, 7);
+                                glUniform4f(uVParA, clampf(g_state.draco_rift_scale / 0.50f, 0.0f, 1.0f), t, 0.0f, 0.0f);
+                                float d = g_state.draco_rift_scale * 2.15f;
+                                draw_horiz_quad(g_state.draco_rift_pos, 0.0f, d, d);
+                            }
+                            // Stage 2 & 3 (0.45-1.95s): 8 Giant Meteors (Volcanic Rock Core + FBM Dragon-Flame Cone + Wake Ribbon)!
+                            for (int m = 0; m < MAX_METEORS; ++m) {
+                                const DracoMeteorUnit& mu = g_state.draco_meteors[m];
+                                if (!mu.spawned) continue;
+                                if (!mu.impacted) {
+                                    Vec3 mdir = v3_norm(v3_sub(mu.target_p, mu.start_p));
+                                    Vec3 tail_end = v3_sub(mu.cur_p, v3_scale(mdir, 0.44f));
+                                    Vec3 wake_end = v3_lerp(mu.cur_p, mu.start_p, 0.65f);
+
+                                    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                                    glUniform1i(uVMode, 8);
+                                    glUniform4f(uVParA, 1.0f, mu.prog, (float)m * 2.3f, 0.0f);
+                                    draw_sphere_vfx(g_icosa_mesh, mu.cur_p, 0.076f, 0.076f, 0.076f, t * 14.0f + m);
+
+                                    glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+                                    glUniform4f(uVParA, 0.94f, mu.prog, (float)m * 2.3f, 1.0f);
+                                    draw_seg_vfx(g_cyl_mesh, mu.cur_p, tail_end, 0.088f, 0.088f, t * 10.0f + m);
+
+                                    glUniform1i(uVMode, 6);
+                                    glUniform4f(uVColA, 0.72f, 0.12f, 0.96f, 1.0f);
+                                    glUniform4f(uVColB, 1.00f, 0.56f, 0.14f, 1.0f);
+                                    glUniform4f(uVParA, 0.78f, mu.prog, (float)m, 0.0f);
+                                    draw_seg_vfx(g_spiral_ribbon_mesh, mu.cur_p, wake_end, 0.065f, 0.065f, -t * 14.0f + m);
+                                } else {
+                                    float imp_t = t - (0.45f + m * 0.090f + 0.34f);
+                                    if (imp_t >= 0.0f && imp_t < 0.28f) {
+                                        float iu = imp_t / 0.28f;
+                                        float rad = 0.10f + iu * 0.38f;
+                                        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+                                        glUniform1i(uVMode, 1);
+                                        glUniform4f(uVParA, (1.0f - iu) * 0.90f, iu, (float)m, 0.0f);
+                                        draw_horiz_quad(v3_add(mu.target_p, {0.0f, 0.015f, 0.0f}), m * 1.1f, rad * 2.0f, rad * 2.0f);
+                                    }
+                                }
+                            }
+                            break;
+                        }
+
+                        case UMOVE_PSYCHIC: {
+                            if (t < 0.35f) {
+                                // Stage 1 (0.00-0.35s): 3 Expanding Magenta Telekinetic Head Ripples!
+                                float u = t / 0.35f;
+                                glUniform1i(uVMode, 9);
+                                for (int r = 0; r < 3; ++r) {
+                                    float ru = clampf((u - r * 0.20f) / 0.75f, 0.0f, 1.0f);
+                                    if (ru <= 0.01f) continue;
+                                    float d = (0.12f + ru * 0.45f) * 2.0f;
+                                    float mm[16];
+                                    mat4_billboard_facing(mm, atk.head_world, head_center, cur_head_up, d * 0.5f, d * 0.5f);
+                                    glUniformMatrix4fv(uVModel, 1, GL_FALSE, mm);
+                                    glUniform4f(uVParA, (1.0f - ru) * 0.95f, ru, (float)r, 1.0f);
+                                    glBindVertexArray(g_quad_mesh.vao);
+                                    glDrawElements(GL_TRIANGLES, g_quad_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
+                                }
+                            } else if (t < 1.32f) {
+                                // Stage 2 & 3 (0.35-1.32s): Chromatic-Dispersion Sphere + 3 Cross-Axis Holo Protractor Rings!
+                                float grow = smoothstepf(0.35f, 0.50f, t);
+                                float impl = (t >= 1.15f) ? (1.0f - smoothstepf(1.15f, 1.29f, t) * 0.84f) : 1.0f;
+                                float sc   = grow * impl;
+                                Vec3 pc    = def.hit_world;
+
+                                glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+                                glUniform1i(uVMode, 9);
+                                glUniform4f(uVParA, 0.92f, t, 0.0f, 0.0f);
+                                draw_sphere_vfx(g_sphere_mesh, pc, 0.34f * sc, 0.34f * sc, 0.34f * sc, t * 4.0f);
+
+                                // 3 Orthogonal Gyroscopic Graduated Holographic Rings!
+                                const float tilts[3][2] = {{0.62f, 0.20f}, {-0.78f, 1.05f}, {1.28f, -0.55f}};
+                                const float spds[3]     = {5.4f, -6.2f, 4.8f};
+                                glBindVertexArray(g_quad_mesh.vao);
+                                for (int r = 0; r < 3; ++r) {
+                                    float mt[16], mx[16], mz[16], my[16], ms[16], a0[16], a1[16], a2[16], mm[16];
+                                    mat4_translate(mt, pc.x, pc.y, pc.z);
+                                    mat4_rotate_x(mx, tilts[r][0]);
+                                    mat4_rotate_z(mz, tilts[r][1]);
+                                    mat4_rotate_y(my, t * spds[r]);
+                                    float d = (0.76f + r * 0.06f) * sc;
+                                    mat4_scale(ms, d, d, 1.0f);
+                                    mat4_mul(a0, mt, mx);
+                                    mat4_mul(a1, a0, mz);
+                                    mat4_mul(a2, a1, my);
+                                    mat4_mul(mm, a2, ms);
+                                    glUniformMatrix4fv(uVModel, 1, GL_FALSE, mm);
+                                    glUniform4f(uVParA, 0.96f, t, (float)r, 1.0f);
+                                    glDrawElements(GL_TRIANGLES, g_quad_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
+                                }
+                            }
+                            if (t >= 1.22f) {
+                                float su = clampf((t - 1.22f) / 0.40f, 0.0f, 1.0f);
+                                float d  = (0.20f + su * 1.15f);
+                                glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+                                glUniform1i(uVMode, 9);
+                                glUniform4f(uVParA, (1.0f - su) * 0.96f, su, 2.0f, 1.0f);
+                                draw_horiz_quad(v3_add(def_ground, {0.0f, 0.02f, 0.0f}), t * 4.0f, d, d);
+                            }
+                            break;
+                        }
+
+                        case UMOVE_FLAMETHROWER: {
+                            if (t > 0.28f && t < 1.12f) {
+                                float ext = clampf((t - 0.28f) / 0.18f, 0.0f, 1.0f);
+                                float fade = 1.0f - smoothstepf(0.95f, 1.12f, t);
+                                glUniform1i(uVMode, 1);
+                                glUniform4f(uVParA, 0.92f * fade, t, 0.7f, 1.0f);
+                                draw_seg_vfx(g_cyl_mesh, atk_mouth, v3_lerp(atk_mouth, def_hit, ext), 0.058f, 0.058f, t * 14.0f);
+                            }
+                            break;
+                        }
+
+                        case UMOVE_ICE_BEAM: {
+                            if (t > 0.28f && t < 1.10f) {
+                                float ext = clampf((t - 0.28f) / 0.16f, 0.0f, 1.0f);
+                                float fade = 1.0f - smoothstepf(0.92f, 1.10f, t);
+                                glUniform1i(uVMode, 2);
+                                glUniform4f(uVParA, 0.94f * fade, t, 2.0f, 1.0f);
+                                draw_seg_vfx(g_cyl_mesh, atk_mouth, v3_lerp(atk_mouth, def_hit, ext), 0.046f, 0.046f, t * 18.0f);
+                            }
+                            break;
+                        }
+
+                        default:
+                            break;
+                    }
+                }
+
+                // B4. 4 Physical 3D Status Ailment Entities (BRN Flames, FRZ Ice Crystal Shell, PAR Arcs, PSN Bubbles)!
+                for (int s = 0; s < 2; ++s) {
+                    const AppState::BattleCombatant& cb = g_state.combatants[s];
+                    if (cb.hp <= 0.01f || cb.summon_scale < 0.10f || cb.status == BSTATUS_NONE) continue;
+                    float h_sc = kSpeciesTable[cb.species].target_ar_height_m;
+
+                    if (cb.status == BSTATUS_BRN) {
+                        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+                        glUniform1i(uVMode, 1);
+                        for (int k = 0; k < 3; ++k) {
+                            float ang = g_state.real_time * 4.2f + k * (2.0f * PI_F / 3.0f);
+                            float rad = h_sc * 0.34f;
+                            float bob = 0.06f * sinf(g_state.real_time * 6.5f + k * 2.0f);
+                            Vec3 fp = v3_add(cb.hit_world, {cosf(ang) * rad, bob, sinf(ang) * rad});
+                            glUniform4f(uVParA, 0.88f, 0.5f, (float)k * 1.9f, 0.0f);
+                            draw_sphere_vfx(g_sphere_mesh, fp, 0.036f, 0.072f, 0.036f, ang);
+                        }
+                    } else if (cb.status == BSTATUS_FRZ) {
+                        // 3D Translucent Faceted Polyhedral Ice Crystal Shell Encasing Frozen Pokémon!
+                        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                        glUniform1i(uVMode, 15);
+                        glUniform4f(uVParA, 0.86f, 0.0f, 0.0f, 0.0f);
+                        Vec3 ic = v3_add(cb.ground_world, {0.0f, h_sc * 0.52f, 0.0f});
+                        draw_sphere_vfx(g_icosa_mesh, ic, h_sc * 0.48f, h_sc * 0.62f, h_sc * 0.48f, 0.35f);
+                    } else if (cb.status == BSTATUS_PAR) {
+                        // Stereo-Deterministic 16Hz Jumping 3D Surface Electric Arcs!
+                        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+                        float m_ident[16];
+                        mat4_identity(m_ident);
+                        glUniformMatrix4fv(uVModel, 1, GL_FALSE, m_ident);
+                        glUniform1i(uVMode, 4);
+                        glUniform4f(uVParA, 0.95f, 0.5f, 0.0f, 0.0f);
+                        float qstep = floorf(g_state.real_time * 16.0f);
+                        for (int a = 0; a < 3; ++a) {
+                            MidpointArc3D parc;
+                            parc.active = true;
+                            parc.width  = 0.010f;
+                            parc.count  = 9;
+                            float a0 = qstep * 1.7f + a * 2.1f + s * 3.0f;
+                            float a1 = a0 + 1.85f;
+                            float rr = h_sc * 0.36f;
+                            Vec3 p0 = v3_add(cb.hit_world, {cosf(a0) * rr, -h_sc * 0.18f + 0.08f * sinf(a0 * 2.3f), sinf(a0) * rr});
+                            Vec3 p1 = v3_add(cb.hit_world, {cosf(a1) * rr,  h_sc * 0.22f + 0.08f * cosf(a1 * 1.9f), sinf(a1) * rr});
+                            for (int pi = 0; pi < 9; ++pi) {
+                                float u = (float)pi / 8.0f;
+                                Vec3 b = v3_lerp(p0, p1, u);
+                                float j = sinf(u * PI_F) * 0.045f;
+                                b.x += sinf(qstep * 3.1f + pi * 2.7f + a) * j;
+                                b.y += cosf(qstep * 2.3f + pi * 3.3f + a) * j;
+                                b.z += sinf(qstep * 4.1f + pi * 1.9f + a) * j;
+                                parc.pts[pi] = b;
+                            }
+                            draw_dynamic_bolt_arc(parc, eye_pos);
+                        }
+                    } else if (cb.status == BSTATUS_PSN) {
+                        // Rising Buoyant 3D Purple Toxic Miasma Bubbles!
+                        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                        glUniform1i(uVMode, 15);
+                        for (int b = 0; b < 5; ++b) {
+                            float ph = fmodf(g_state.real_time * 0.65f + b * 0.20f, 1.0f);
+                            float ang = b * 1.256f + g_state.real_time * 1.4f;
+                            float rad = h_sc * (0.22f + 0.12f * sinf(ph * PI_F));
+                            Vec3 bp = v3_add(cb.ground_world, {cosf(ang) * rad, 0.06f + ph * h_sc * 0.95f, sinf(ang) * rad});
+                            float br = (0.022f + 0.016f * sinf(ph * PI_F));
+                            glUniform4f(uVParA, sinf(ph * PI_F) * 0.92f, ph, (float)b, 1.0f);
+                            draw_sphere_vfx(g_sphere_mesh, bp, br, br, br, 0.0f);
+                        }
+                    }
+                }
             }
 
-            // Active 3D Battle Move Projectiles & Formations (喷射火焰, 大字爆炎, 龙之爪, 空气斩, 电光一闪)
+            // Switch back to g_prog_prop for Charizard Tail Flame, Physics Particles & 3D HP Bars!
+            glUseProgram(g_prog_prop);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+            glBindVertexArray(g_joint_sphere_mesh.vao);
+            glUniform1i(uPMode, 2);
+
+            // Iconic flickering 3D Charizard Tail Flame anchored 1:1 on tail tip (Player OR Opponent)!
+            for (int s = 0; s < 2; ++s) {
+                const AppState::BattleCombatant& cb = g_state.combatants[s];
+                if (cb.species == BSPEC_CHARIZARD && cb.summon_scale > 0.10f && cb.hp > 0.01f) {
+                    bool casting_fire = ((g_state.battle_phase == BPHASE_FIRST_ATTACK || g_state.battle_phase == BPHASE_SECOND_ATTACK) &&
+                                         g_state.cur_attacker_side == s &&
+                                         (g_state.cur_cast_move == UMOVE_FIRE_BLAST || g_state.cur_cast_move == UMOVE_FLAMETHROWER));
+                    float fire_boost = casting_fire ? 1.85f : 1.0f;
+                    float flk = 1.0f + 0.18f * sinf(g_state.real_time * 28.0f + s * 2.0f);
+                    float fr  = 0.052f * fire_boost * flk;
+                    Vec3  tp  = cb.tail_tip_world;
+                    float mt[16], ms[16], mm[16], mmvp[16];
+                    mat4_translate(mt, tp.x, tp.y + fr * 0.65f, tp.z);
+                    mat4_scale(ms, fr, fr * 1.75f, fr);
+                    mat4_mul(mm, mt, ms);
+                    mat4_mul(mmvp, vp, mm);
+                    glUniformMatrix4fv(uPMVP, 1, GL_FALSE, mmvp);
+                    glUniformMatrix4fv(uPModel, 1, GL_FALSE, mm);
+                    glUniform4f(uColA, 1.00f, 0.34f, 0.05f, 0.88f);
+                    glUniform4f(uColB, 1.00f, 0.82f, 0.18f, 0.88f);
+                    glDrawElements(GL_TRIANGLES, g_joint_sphere_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
+
+                    mat4_translate(mt, tp.x, tp.y + fr * 0.35f, tp.z);
+                    mat4_scale(ms, fr * 0.55f, fr * 0.95f, fr * 0.55f);
+                    mat4_mul(mm, mt, ms);
+                    mat4_mul(mmvp, vp, mm);
+                    glUniformMatrix4fv(uPMVP, 1, GL_FALSE, mmvp);
+                    glUniformMatrix4fv(uPModel, 1, GL_FALSE, mm);
+                    glUniform4f(uColA, 1.00f, 0.96f, 0.68f, 0.96f);
+                    glUniform4f(uColB, 1.00f, 1.00f, 1.00f, 0.96f);
+                    glDrawElements(GL_TRIANGLES, g_joint_sphere_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
+                }
+            }
+
+            // Physics-Simulated 3D Elemental Impact & Barrage Particles (150 Embers, 160 Droplets, 100 Sparks, Lava, Ice, Sludge)
             for (int bi = 0; bi < MAX_BATTLE_VFX; ++bi) {
                 const BattleVfxOrb& fx = g_state.battle_vfx[bi];
                 if (!fx.active) continue;
-                float u = fx.life / fx.max_life;
-                float a = sinf(clampf(u, 0.0f, 1.0f) * PI_F);
-                if (fx.kind == 0) a = 1.0f - u * u;
+                float u = clampf(fx.life / fmaxf(0.05f, fx.max_life), 0.0f, 1.0f);
+                float a = (fx.kind == 0 || fx.kind == 2) ? (1.0f - u * u) : sinf(u * PI_F);
                 float mt[16], my[16], ms[16], t0[16], mm[16], mmvp[16];
                 mat4_translate(mt, fx.pos.x, fx.pos.y, fx.pos.z);
-                if (fx.kind == 3) {
-                    // 🌪️ 空气斩: Flattened spinning razor wind-crescent disc!
+                if (fx.kind == 7 || fx.kind == 8) {
                     mat4_rotate_y(my, fx.spin);
-                    mat4_scale(ms, fx.size, fx.size * 0.16f, fx.size * 0.68f);
+                    mat4_scale(ms, fx.size * 1.4f, fx.size * 0.22f, fx.size * 0.85f);
                     mat4_mul(t0, mt, my);
                     mat4_mul(mm, t0, ms);
                 } else {
-                    float pulse = (fx.kind == 1) ? (1.0f + 0.18f * sinf(g_state.real_time * 24.0f + bi)) : 1.0f;
-                    mat4_scale(ms, fx.size * pulse, fx.size * pulse, fx.size * pulse);
+                    mat4_scale(ms, fx.size, fx.size * (fx.kind == 1 ? 1.35f : 1.0f), fx.size);
                     mat4_mul(mm, mt, ms);
                 }
                 mat4_mul(mmvp, vp, mm);
                 glUniformMatrix4fv(uPMVP, 1, GL_FALSE, mmvp);
                 glUniformMatrix4fv(uPModel, 1, GL_FALSE, mm);
-
-                if (fx.kind == 0 || fx.kind == 1) { // 🔥 Flamethrower & 3D 「大」 Fire Blast!
-                    glUniform4f(uColA, 1.00f, 0.36f + 0.45f * (1.0f - u), 0.06f, a * 0.92f);
-                    glUniform4f(uColB, 1.00f, 0.95f, 0.55f, a * 0.92f);
-                } else if (fx.kind == 2) { // 🐉 Dragon Claw Emerald-Teal Flame!
-                    glUniform4f(uColA, 0.08f, 0.98f, 0.58f, a * 0.94f);
-                    glUniform4f(uColB, 0.72f, 1.00f, 0.92f, a * 0.94f);
-                } else if (fx.kind == 3) { // 🌪️ Air Slash Cyan-White Gale Blade!
-                    glUniform4f(uColA, 0.56f, 0.94f, 1.00f, a * 0.88f);
-                    glUniform4f(uColB, 1.00f, 1.00f, 1.00f, a * 0.88f);
-                } else { // 💨 Quick Attack / Iron Tail / Thunderbolt Impact Sparks!
-                    glUniform4f(uColA, 1.00f, 0.92f, 0.42f, a * 0.92f);
-                    glUniform4f(uColB, 1.00f, 1.00f, 1.00f, a * 0.92f);
-                }
+                glUniform4f(uColA, fx.color.x, fx.color.y, fx.color.z, a * 0.94f);
+                glUniform4f(uColB, 1.00f, 0.99f, 0.94f, a * 0.94f);
                 glDrawElements(GL_TRIANGLES, g_joint_sphere_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
             }
 
-            // 2C. Real-Time Glossy 3D Pokémon HP Bars floating above Pikachu & Charizard!
+            // Symmetric Real-Time Glossy 3D Pokémon HP Bars floating above Player [0] & Opponent [1]!
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             glBindVertexArray(g_quad_mesh.vao);
             glUniform1i(uPMode, 6);
-
-            // Pikachu HP Bar
-            {
-                Vec3 p_hp_pos = v3_add(g_state.battle_pika_home, {0.0f, 0.34f * (g_state.char_scale / 0.46f), 0.0f});
+            for (int s = 0; s < 2; ++s) {
+                const AppState::BattleCombatant& cb = g_state.combatants[s];
+                if (cb.summon_scale <= 0.10f) continue;
+                float h_off = kSpeciesTable[cb.species].target_ar_height_m * (s == 1 ? 1.18f : 1.06f) + cb.levitate_y * 0.35f;
+                Vec3 hp_pos = v3_add(cb.home_pos, {0.0f, h_off, 0.0f});
+                float bw = (s == 1) ? 0.36f : 0.25f;
+                float bh = (s == 1) ? 0.035f : 0.026f;
                 float mm[16], mmvp[16];
-                mat4_billboard_facing(mm, p_hp_pos, head_center, cur_head_up, 0.24f, 0.026f);
+                mat4_billboard_facing(mm, hp_pos, head_center, cur_head_up, bw, bh);
                 mat4_mul(mmvp, vp, mm);
                 glUniformMatrix4fv(uPMVP, 1, GL_FALSE, mmvp);
                 glUniformMatrix4fv(uPModel, 1, GL_FALSE, mm);
-                glUniform4f(uColA, clampf(g_state.pika_hp_vis / fmaxf(1.0f, g_state.pika_max_hp), 0.0f, 1.0f), 0.0f, 0.0f, 1.0f);
-                glDrawElements(GL_TRIANGLES, g_quad_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
-            }
-            // Charizard HP Bar
-            if (g_state.enemy_eval_pose.summon_scale > 0.10f) {
-                Vec3 e_hp_pos = v3_add(g_state.battle_enemy_home, {0.0f, 0.92f * (g_state.enemy_scale / 0.48f), 0.0f});
-                float mm[16], mmvp[16];
-                mat4_billboard_facing(mm, e_hp_pos, head_center, cur_head_up, 0.36f, 0.036f);
-                mat4_mul(mmvp, vp, mm);
-                glUniformMatrix4fv(uPMVP, 1, GL_FALSE, mmvp);
-                glUniformMatrix4fv(uPModel, 1, GL_FALSE, mm);
-                glUniform4f(uColA, clampf(g_state.enemy_hp_vis / fmaxf(1.0f, g_state.enemy_max_hp), 0.0f, 1.0f), 1.0f, 0.0f, 1.0f);
+                glUniform4f(uColA, clampf(cb.hp_vis / fmaxf(1.0f, cb.max_hp), 0.0f, 1.0f), (float)s, 0.0f, 1.0f);
                 glDrawElements(GL_TRIANGLES, g_quad_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
             }
 
@@ -11270,28 +13902,39 @@ static void render_viewport_scene(int eye_idx, int vp_x, int vp_y, int vp_w, int
         GLint uTexTint = glGetUniformLocation(g_prog_tex, "uTint");
         glUniform1i(glGetUniformLocation(g_prog_tex, "uTex"), 0);
 
-        // C0. 3D Pokémon Battle Nameplates above Pikachu & Charizard (Rendered in both AR Glasses & Phone Preview!)
+        // C0. 3D Pokémon Battle Nameplates & Status Badges above Both Combatants!
         if (g_state.battle_active) {
-            if (g_battle_textures[6] != 0) {
-                Vec3 np = v3_add(g_state.battle_pika_home, {0.0f, 0.382f * (g_state.char_scale / 0.46f), 0.0f});
-                float mm[16], mmvp[16];
-                mat4_billboard_facing(mm, np, head_center, cur_head_up, 0.22f, 0.038f);
-                mat4_mul(mmvp, vp, mm);
-                glBindTexture(GL_TEXTURE_2D, g_battle_textures[6]);
-                glUniformMatrix4fv(uTexMVP, 1, GL_FALSE, mmvp);
-                glUniform4f(uTexTint, 1.0f, 1.0f, 1.0f, 0.95f);
-                glDrawElements(GL_TRIANGLES, g_quad_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
-            }
-            int e_np_idx = g_state.enemy_is_shiny ? 8 : 7;
-            if (g_state.enemy_eval_pose.summon_scale > 0.10f && g_battle_textures[e_np_idx] != 0) {
-                Vec3 np = v3_add(g_state.battle_enemy_home, {0.0f, 0.985f * (g_state.enemy_scale / 0.48f), 0.0f});
-                float mm[16], mmvp[16];
-                mat4_billboard_facing(mm, np, head_center, cur_head_up, 0.34f, 0.056f);
-                mat4_mul(mmvp, vp, mm);
-                glBindTexture(GL_TEXTURE_2D, g_battle_textures[e_np_idx]);
-                glUniformMatrix4fv(uTexMVP, 1, GL_FALSE, mmvp);
-                glUniform4f(uTexTint, 1.0f, 1.0f, 1.0f, 0.96f);
-                glDrawElements(GL_TRIANGLES, g_quad_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
+            for (int s = 0; s < 2; ++s) {
+                const AppState::BattleCombatant& cb = g_state.combatants[s];
+                if (cb.summon_scale <= 0.10f) continue;
+                float h_off = kSpeciesTable[cb.species].target_ar_height_m * (s == 1 ? 1.18f : 1.06f) + cb.levitate_y * 0.35f;
+                int np_idx = (cb.is_shiny ? 30 : 25) + cb.species;
+                if (g_battle_textures[np_idx] != 0) {
+                    Vec3 np = v3_add(cb.home_pos, {0.0f, h_off + (s == 1 ? 0.056f : 0.042f), 0.0f});
+                    float mm[16], mmvp[16];
+                    mat4_billboard_facing(mm, np, head_center, cur_head_up, (s == 1 ? 0.34f : 0.23f), (s == 1 ? 0.054f : 0.038f));
+                    mat4_mul(mmvp, vp, mm);
+                    glBindTexture(GL_TEXTURE_2D, g_battle_textures[np_idx]);
+                    glUniformMatrix4fv(uTexMVP, 1, GL_FALSE, mmvp);
+                    glUniform4f(uTexTint, 1.0f, 1.0f, 1.0f, 0.96f);
+                    glDrawElements(GL_TRIANGLES, g_quad_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
+                }
+                if (cb.status >= BSTATUS_BRN && cb.status <= BSTATUS_PSN) {
+                    int st_idx = 34 + cb.status; // 35=BRN, 36=FRZ, 37=PAR, 38=PSN
+                    if (g_battle_textures[st_idx] != 0) {
+                        Vec3 sp = v3_add(cb.home_pos, {0.0f, h_off + (s == 1 ? 0.106f : 0.080f), 0.0f});
+                        float pulse = 1.0f + 0.06f * sinf(g_state.real_time * 7.0f);
+                        float mm[16], mmvp[16];
+                        mat4_billboard_facing(mm, sp, head_center, cur_head_up,
+                                              (s == 1 ? 0.125f : 0.092f) * pulse,
+                                              (s == 1 ? 0.034f : 0.025f) * pulse);
+                        mat4_mul(mmvp, vp, mm);
+                        glBindTexture(GL_TEXTURE_2D, g_battle_textures[st_idx]);
+                        glUniformMatrix4fv(uTexMVP, 1, GL_FALSE, mmvp);
+                        glUniform4f(uTexTint, 1.0f, 1.0f, 1.0f, 0.98f);
+                        glDrawElements(GL_TRIANGLES, g_quad_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
+                    }
+                }
             }
         }
     }
@@ -11380,75 +14023,108 @@ static void render_viewport_scene(int eye_idx, int vp_x, int vp_y, int vp_w, int
             }
         }
 
-        // C4. 3D Pokémon Battle Voice Status Pill & Upper-Arc Bare-Hand Clickable 4-Move Deck!
+        // C4. 3D Pokémon Battle Voice Status Pill, Symmetric Roster Switchers & Dynamic 4-Move Deck!
         if (g_state.battle_active && !g_state.spatial_ui_expanded) {
-            // Voice Status / Queued Next-Turn Indicator Pill (neatly below the Upper 2x2 Move Deck!)
-            int v_tex_idx = (g_state.battle_queued_move >= 0 && g_state.battle_queued_move <= 4)
-                          ? (10 + g_state.battle_queued_move) : 9;
+            int qm = g_state.battle_queued_move;
+            int v_tex_idx = 39;
+            if (qm >= 100 && qm < 100 + NUM_UNIFIED_MOVES) {
+                v_tex_idx = 40 + (qm - 100);
+            } else if (qm >= 0 && qm < 4) {
+                v_tex_idx = 40 + g_state.combatants[0].moves[qm];
+            }
             if (g_battle_textures[v_tex_idx] != 0 &&
-                (g_state.battle_queued_move >= 0 || g_state.banner_hold_timer <= 0.0f)) {
-                Vec3 vp_pos = battle_ui_offset_world(0.0f, -0.018f, 0.0f);
+                (qm >= 0 || g_state.banner_hold_timer <= 0.0f)) {
+                Vec3 vp_pos = battle_ui_offset_world(0.0f, -0.022f, 0.0f);
                 float mm[16], mmvp[16];
-                mat4_billboard_facing(mm, vp_pos, head_center, cur_head_up, 0.185f, 0.019f);
+                mat4_billboard_facing(mm, vp_pos, head_center, cur_head_up, 0.190f, 0.019f);
                 mat4_mul(mmvp, vp, mm);
                 glBindTexture(GL_TEXTURE_2D, g_battle_textures[v_tex_idx]);
                 glUniformMatrix4fv(uTexMVP, 1, GL_FALSE, mmvp);
-                bool queued = (g_state.battle_queued_move >= 0);
+                bool queued = (qm >= 0);
                 glUniform4f(uTexTint, 1.0f, queued ? 0.96f : 1.0f, queued ? 0.68f : 1.0f, queued ? 0.98f : 0.82f);
                 glDrawElements(GL_TRIANGLES, g_quad_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
             }
 
-                bool on_result = (g_state.battle_phase == BPHASE_VICTORY || g_state.battle_phase == BPHASE_DEFEAT);
-                if (!on_result) {
-                    float deck_alpha = (g_state.battle_phase == BPHASE_PLAYER_TURN) ? 0.96f : 0.42f;
-                    for (int cid = 0; cid < 4; ++cid) {
-                        if (g_battle_textures[cid] == 0) continue;
-                        Vec3 cp = get_battle_card_world_pos(cid);
-                        bool hov    = (g_state.battle_hovered_card == cid);
-                        bool flash  = (g_state.battle_flash_card == cid && g_state.battle_card_flash_tmr > 0.0f);
-                        bool queued = (g_state.battle_queued_move == cid);
-                        float sc    = (flash ? 1.16f : ((hov || queued) ? 1.10f : 1.0f));
-                        float mm[16], mmvp[16];
-                        mat4_billboard_facing(mm, cp, head_center, cur_head_up, 0.080f * sc, 0.023f * sc);
-                        mat4_mul(mmvp, vp, mm);
-                        glBindTexture(GL_TEXTURE_2D, g_battle_textures[cid]);
-                        glUniformMatrix4fv(uTexMVP, 1, GL_FALSE, mmvp);
-                        if (flash || hov || queued) {
-                            glUniform4f(uTexTint, 1.0f, 0.96f, 0.68f, 1.0f);
-                        } else {
-                            glUniform4f(uTexTint, 1.0f, 1.0f, 1.0f, deck_alpha);
-                        }
-                        glDrawElements(GL_TRIANGLES, g_quad_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
-                    }
-                } else if (g_battle_textures[4] != 0) {
-                    // 🔄 再战一场 Card on Victory / Defeat
-                    Vec3 rp = get_battle_card_world_pos(4);
-                    bool hov = (g_state.battle_hovered_card == 4);
-                    float sc = hov ? 1.12f : 1.0f;
+            bool on_result = (g_state.battle_phase == BPHASE_VICTORY || g_state.battle_phase == BPHASE_DEFEAT);
+            if (!on_result) {
+                float deck_alpha = (g_state.battle_phase == BPHASE_PLAYER_TURN) ? 0.96f : 0.45f;
+                for (int cid = 0; cid < 4; ++cid) {
+                    int mid = g_state.combatants[0].moves[cid];
+                    if (mid < 0 || mid >= NUM_UNIFIED_MOVES || g_battle_textures[mid] == 0) continue;
+                    Vec3 cp = get_battle_card_world_pos(cid);
+                    bool hov    = (g_state.battle_hovered_card == cid);
+                    bool flash  = (g_state.battle_flash_card == cid && g_state.battle_card_flash_tmr > 0.0f);
+                    bool queued = (qm == cid || qm == 100 + mid);
+                    float sc    = (flash ? 1.16f : ((hov || queued) ? 1.10f : 1.0f));
                     float mm[16], mmvp[16];
-                    mat4_billboard_facing(mm, rp, head_center, cur_head_up, 0.072f * sc, 0.025f * sc);
+                    mat4_billboard_facing(mm, cp, head_center, cur_head_up, 0.080f * sc, 0.023f * sc);
                     mat4_mul(mmvp, vp, mm);
-                    glBindTexture(GL_TEXTURE_2D, g_battle_textures[4]);
+                    glBindTexture(GL_TEXTURE_2D, g_battle_textures[mid]);
                     glUniformMatrix4fv(uTexMVP, 1, GL_FALSE, mmvp);
-                    glUniform4f(uTexTint, 1.0f, hov ? 0.96f : 1.0f, hov ? 0.70f : 1.0f, 0.96f);
+                    if (flash || hov || queued) {
+                        glUniform4f(uTexTint, 1.0f, 0.96f, 0.68f, 1.0f);
+                    } else {
+                        glUniform4f(uTexTint, 1.0f, 1.0f, 1.0f, deck_alpha);
+                    }
                     glDrawElements(GL_TRIANGLES, g_quad_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
                 }
 
-                // 🏳️ 退出对战 Pill
-                if (g_battle_textures[5] != 0) {
-                    Vec3 ep = get_battle_card_world_pos(5);
-                    bool hov = (g_state.battle_hovered_card == 5);
+                // Symmetric Bare-Hand Roster Switcher Pills: [🔄 我方: xxx ▶] (cid=6) & [🔄 对手: xxx ▶] (cid=7)
+                int p_sw_tex = 15 + (g_state.combatants[0].species % NUM_BATTLE_SPECIES);
+                if (g_battle_textures[p_sw_tex] != 0) {
+                    Vec3 sp = get_battle_card_world_pos(6);
+                    bool hov = (g_state.battle_hovered_card == 6);
                     float sc = hov ? 1.12f : 1.0f;
-                    float sx = on_result ? 0.072f : 0.052f;
-                    float sy = on_result ? 0.025f : 0.018f;
                     float mm[16], mmvp[16];
-                    mat4_billboard_facing(mm, ep, head_center, cur_head_up, sx * sc, sy * sc);
+                    mat4_billboard_facing(mm, sp, head_center, cur_head_up, 0.068f * sc, 0.018f * sc);
                     mat4_mul(mmvp, vp, mm);
-                    glBindTexture(GL_TEXTURE_2D, g_battle_textures[5]);
+                    glBindTexture(GL_TEXTURE_2D, g_battle_textures[p_sw_tex]);
                     glUniformMatrix4fv(uTexMVP, 1, GL_FALSE, mmvp);
-                    glUniform4f(uTexTint, 1.0f, 1.0f, 1.0f, on_result ? 0.96f : 0.85f);
+                    glUniform4f(uTexTint, 1.0f, hov ? 0.96f : 1.0f, hov ? 0.72f : 1.0f, 0.92f);
                     glDrawElements(GL_TRIANGLES, g_quad_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
                 }
+                int e_sw_tex = 20 + (g_state.combatants[1].species % NUM_BATTLE_SPECIES);
+                if (g_battle_textures[e_sw_tex] != 0) {
+                    Vec3 sp = get_battle_card_world_pos(7);
+                    bool hov = (g_state.battle_hovered_card == 7);
+                    float sc = hov ? 1.12f : 1.0f;
+                    float mm[16], mmvp[16];
+                    mat4_billboard_facing(mm, sp, head_center, cur_head_up, 0.068f * sc, 0.018f * sc);
+                    mat4_mul(mmvp, vp, mm);
+                    glBindTexture(GL_TEXTURE_2D, g_battle_textures[e_sw_tex]);
+                    glUniformMatrix4fv(uTexMVP, 1, GL_FALSE, mmvp);
+                    glUniform4f(uTexTint, 1.0f, hov ? 0.96f : 1.0f, hov ? 0.72f : 1.0f, 0.92f);
+                    glDrawElements(GL_TRIANGLES, g_quad_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
+                }
+            } else if (g_battle_textures[13] != 0) {
+                // 🔄 再战一场 Card on Victory / Defeat
+                Vec3 rp = get_battle_card_world_pos(4);
+                bool hov = (g_state.battle_hovered_card == 4);
+                float sc = hov ? 1.12f : 1.0f;
+                float mm[16], mmvp[16];
+                mat4_billboard_facing(mm, rp, head_center, cur_head_up, 0.072f * sc, 0.025f * sc);
+                mat4_mul(mmvp, vp, mm);
+                glBindTexture(GL_TEXTURE_2D, g_battle_textures[13]);
+                glUniformMatrix4fv(uTexMVP, 1, GL_FALSE, mmvp);
+                glUniform4f(uTexTint, 1.0f, hov ? 0.96f : 1.0f, hov ? 0.70f : 1.0f, 0.96f);
+                glDrawElements(GL_TRIANGLES, g_quad_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
+            }
+
+            // 🏳️ 退出对战 Pill (index 14)
+            if (g_battle_textures[14] != 0) {
+                Vec3 ep = get_battle_card_world_pos(5);
+                bool hov = (g_state.battle_hovered_card == 5);
+                float sc = hov ? 1.12f : 1.0f;
+                float sx = on_result ? 0.072f : 0.048f;
+                float sy = on_result ? 0.025f : 0.018f;
+                float mm[16], mmvp[16];
+                mat4_billboard_facing(mm, ep, head_center, cur_head_up, sx * sc, sy * sc);
+                mat4_mul(mmvp, vp, mm);
+                glBindTexture(GL_TEXTURE_2D, g_battle_textures[14]);
+                glUniformMatrix4fv(uTexMVP, 1, GL_FALSE, mmvp);
+                glUniform4f(uTexTint, 1.0f, 1.0f, 1.0f, on_result ? 0.96f : 0.88f);
+                glDrawElements(GL_TRIANGLES, g_quad_mesh.index_count, GL_UNSIGNED_SHORT, nullptr);
+            }
         }
     }
 
@@ -11572,6 +14248,8 @@ Java_com_xreal_pikachuxr_PikaNative_nativePrepareSession(
         JNIEnv* env, jclass /*clazz*/, jstring service_params) {
     g_stop_requested = false;
     g_api_cycle_count = 0;
+    g_perc_6dof_wait_attempts = 0;
+    g_has_prev_head_rot = false;
     pthread_mutex_lock(&g_state.lock);
     ensure_defaults_locked();
     if (service_params) {
@@ -11630,10 +14308,11 @@ Java_com_xreal_pikachuxr_PikaNative_nativeOnSurfaceCreated(
     memset(g_battle_textures, 0, sizeof(g_battle_textures));
     memset(g_toggle_textures, 0, sizeof(g_toggle_textures));
 
-    g_prog_skinned = link_program(kSkinnedVS, kSkinnedFS);
-    g_prog_prop    = link_program(kPropVS,    kPropFS);
-    g_prog_tex     = link_program(kTexVS,     kTexFS);
-    g_prog_hand    = link_program(kHandVS,    kHandFS);
+    g_prog_skinned    = link_program(kSkinnedVS,   kSkinnedFS);
+    g_prog_prop       = link_program(kPropVS,      kPropFS);
+    g_prog_tex        = link_program(kTexVS,       kTexFS);
+    g_prog_hand       = link_program(kHandVS,      kHandFS);
+    g_prog_battle_vfx = link_program(kBattleVfxVS, kBattleVfxFS);
 
     g_hand_u.vp             = glGetUniformLocation(g_prog_hand, "uVP");
     g_hand_u.model          = glGetUniformLocation(g_prog_hand, "uModel");
@@ -11659,11 +14338,25 @@ Java_com_xreal_pikachuxr_PikaNative_nativeOnSurfaceCreated(
     build_cylinder_mesh(&g_cyl_mesh, 18);
     build_ring_mesh(&g_ring_mesh, 0.0f, 1.0f, 96);
     build_quad_mesh(&g_quad_mesh);
+    build_icosa_crystal_mesh(&g_icosa_mesh);
+    build_spiral_ribbon_mesh(&g_spiral_ribbon_mesh, 72, 2.75f, 0.30f);
+    build_instanced_leaf_mesh(&g_leaf_inst_mesh, &g_leaf_inst_vbo);
+    init_dynamic_bolt_mesh(&g_bolt_dyn_mesh);
     g_msaa_ready = false;
     g_msaa_fbo = 0;
 
-    LOGI("PikachuXR GL Surface initialized: skinned=%u prop=%u tex=%u hand=%u",
-         g_prog_skinned, g_prog_prop, g_prog_tex, g_prog_hand);
+    const char* gl_rend = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+    const char* gl_vend = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
+    const char* gl_ver  = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+    snprintf(g_diag_gl_renderer, sizeof(g_diag_gl_renderer), "%s", gl_rend ? gl_rend : "null");
+    snprintf(g_diag_gl_vendor,   sizeof(g_diag_gl_vendor),   "%s", gl_vend ? gl_vend : "null");
+    snprintf(g_diag_gl_version,  sizeof(g_diag_gl_version),  "%s", gl_ver  ? gl_ver  : "null");
+    GLint max_ts = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_ts);
+    g_diag_max_tex_size = (int)max_ts;
+
+    LOGI("PikachuXR GL Surface initialized: gpu='%s' maxTex=%d skinned=%u prop=%u tex=%u hand=%u vfx=%u",
+         g_diag_gl_renderer, g_diag_max_tex_size, g_prog_skinned, g_prog_prop, g_prog_tex, g_prog_hand, g_prog_battle_vfx);
     g_last_frame_ns = now_monotonic_ns();
 }
 
@@ -11723,7 +14416,7 @@ Java_com_xreal_pikachuxr_PikaNative_nativeUploadTexture(
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     }
 
-    bool wrap_repeat = (category == 4);
+    bool wrap_repeat = (category == 4 && index < 16);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap_repeat ? GL_REPEAT : GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap_repeat ? GL_REPEAT : GL_CLAMP_TO_EDGE);
 
@@ -11765,13 +14458,107 @@ Java_com_xreal_pikachuxr_PikaNative_nativeUploadTexture(
     }
 }
 
+static GLuint* get_tex_slot_ptr_by_cat(int category, int index) {
+    if (category == 0 && index >= 0 && index < NUM_ANIMS)       return &g_info_textures[index];
+    if (category == 1 && index >= 0 && index < NUM_BUTTONS)     return &g_btn_textures[index];
+    if (category == 2 && index >= 0 && index < NUM_BANNERS)     return &g_banner_textures[index];
+    if (category == 3 && index >= 0 && index < NUM_WRIST_BTNS)  return &g_wrist_textures[index];
+    if (category == 4 && index >= 0 && index < NUM_CHAR_TEX)    return &g_char_textures[index];
+    if (category == 5 && index >= 0 && index < 2)               return &g_toggle_textures[index];
+    if (category == 6 && index >= 0 && index < NUM_BATTLE_TEX)  return &g_battle_textures[index];
+    return nullptr;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_xreal_pikachuxr_PikaNative_nativeAllocEmptyTexture2D(
+        JNIEnv* /*env*/, jclass /*clazz*/, jint category, jint index, jint width, jint height) {
+    GLuint* slot = get_tex_slot_ptr_by_cat((int)category, (int)index);
+    if (!slot || width <= 0 || height <= 0) return JNI_FALSE;
+    if (g_diag_max_tex_size > 0 && (width > g_diag_max_tex_size || height > g_diag_max_tex_size)) {
+        return JNI_FALSE;
+    }
+    if (*slot != 0) {
+        glDeleteTextures(1, slot);
+        *slot = 0;
+    }
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    if (tex == 0) return JNI_FALSE;
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    (void)glGetError();
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)width, (GLsizei)height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    if (glGetError() != GL_NO_ERROR) {
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glDeleteTextures(1, &tex);
+        return JNI_FALSE;
+    }
+    bool wrap_repeat = (category == 4 && index < 16);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap_repeat ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap_repeat ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    *slot = tex;
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_xreal_pikachuxr_PikaNative_nativeUploadTextureSubImage(
+        JNIEnv* env, jclass /*clazz*/, jint category, jint index, jint xoff, jint yoff, jobject bitmap) {
+    if (!bitmap) return;
+    GLuint* slot = get_tex_slot_ptr_by_cat((int)category, (int)index);
+    if (!slot || *slot == 0) return;
+    AndroidBitmapInfo info;
+    if (AndroidBitmap_getInfo(env, bitmap, &info) < 0) return;
+    void* pixels = nullptr;
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) < 0 || !pixels) return;
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, *slot);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, (GLint)xoff, (GLint)yoff,
+                    (GLsizei)info.width, (GLsizei)info.height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    AndroidBitmap_unlockPixels(env, bitmap);
+}
+
+JNIEXPORT void JNICALL
+Java_com_xreal_pikachuxr_PikaNative_nativeFinalizeTextureMipmaps(
+        JNIEnv* /*env*/, jclass /*clazz*/, jint category, jint index) {
+    GLuint* slot = get_tex_slot_ptr_by_cat((int)category, (int)index);
+    if (!slot || *slot == 0) return;
+    bool is_face_atlas = (category == 4 && (index == 1 || index == 2 || index == 3 ||
+                                            index == 6 || index == 7 || index == 8 ||
+                                            index == 12 || index == 15));
+    if (is_face_atlas) return;
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, *slot);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    GLfloat max_aniso = 1.0f;
+    glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &max_aniso);
+    if (glGetError() == GL_NO_ERROR && max_aniso > 1.0f) {
+        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, fminf(max_aniso, 16.0f));
+        (void)glGetError();
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+}
+
 JNIEXPORT void JNICALL
 Java_com_xreal_pikachuxr_PikaNative_nativeRenderStereoFrame(
         JNIEnv* /*env*/, jclass /*clazz*/, jint width, jint height) {
     uint64_t now_ns = now_monotonic_ns();
     float dt = (g_last_frame_ns > 0) ? (float)(now_ns - g_last_frame_ns) * 1e-9f : (1.0f / 72.0f);
     g_last_frame_ns = now_ns;
+    if (dt > 0.0005f && dt < 0.25f) {
+        g_diag_smooth_fps = g_diag_smooth_fps * 0.92f + (1.0f / dt) * 0.08f;
+    }
     if (dt <= 0.0f || dt > 0.1f) dt = 1.0f / 72.0f;
+    g_diag_vp_w = (int)width;
+    g_diag_vp_h = (int)height;
+    g_diag_rendered_frames++;
 
     update_scene_and_interactions(dt, false);
 
@@ -11782,9 +14569,21 @@ Java_com_xreal_pikachuxr_PikaNative_nativeRenderStereoFrame(
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-    int eye_w = width / 2;
-    render_viewport_scene(0, 0,     0, eye_w, height, false);
-    render_viewport_scene(1, eye_w, 0, eye_w, height, false);
+    pthread_mutex_lock(&g_state.lock);
+    int rmode = g_state.display_render_mode;
+    bool render_sbs = (rmode == 1) || (rmode == 0 && width >= 3000);
+    if (render_sbs) {
+        int eye_w = width / 2;
+        render_viewport_scene(0, 0,     0, eye_w, height, false);
+        render_viewport_scene(1, eye_w, 0, eye_w, height, false);
+    } else {
+        // Mode 2 (1920x1080 Single 2D Spatial): un-split centered frame for XREAL One default 2D plug-and-play!
+        float saved_ipd_x = g_state.eye_from_head[0].m[12];
+        g_state.eye_from_head[0].m[12] = 0.0f;
+        render_viewport_scene(0, 0, 0, width, height, false);
+        g_state.eye_from_head[0].m[12] = saved_ipd_x;
+    }
+    pthread_mutex_unlock(&g_state.lock);
 
     if (g_msaa_ready) {
         glBindFramebuffer(GL_READ_FRAMEBUFFER, g_msaa_fbo);
@@ -11800,14 +14599,31 @@ Java_com_xreal_pikachuxr_PikaNative_nativeRenderMonoFrame(
     uint64_t now_ns = now_monotonic_ns();
     float dt = (g_last_frame_ns > 0) ? (float)(now_ns - g_last_frame_ns) * 1e-9f : (1.0f / 60.0f);
     g_last_frame_ns = now_ns;
+    if (dt > 0.0005f && dt < 0.25f) {
+        g_diag_smooth_fps = g_diag_smooth_fps * 0.92f + (1.0f / dt) * 0.08f;
+    }
     if (dt <= 0.0f || dt > 0.1f) dt = 1.0f / 60.0f;
+    g_diag_vp_w = (int)width;
+    g_diag_vp_h = (int)height;
+    g_diag_rendered_frames++;
 
     update_scene_and_interactions(dt, true);
 
+    bool mirror_black = false;
+    pthread_mutex_lock(&g_state.lock);
+    mirror_black = g_state.mirror_glass_bg_black;
+    pthread_mutex_unlock(&g_state.lock);
+
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glClearColor(0.06f, 0.05f, 0.10f, 1.0f);
+    if (mirror_black) {
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    } else {
+        glClearColor(0.06f, 0.05f, 0.10f, 1.0f);
+    }
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    pthread_mutex_lock(&g_state.lock);
     render_viewport_scene(0, 0, 0, width, height, true);
+    pthread_mutex_unlock(&g_state.lock);
 }
 
 JNIEXPORT void JNICALL
@@ -11890,11 +14706,57 @@ Java_com_xreal_pikachuxr_PikaNative_nativeSetHandVisMode(
 }
 
 JNIEXPORT void JNICALL
+Java_com_xreal_pikachuxr_PikaNative_nativeSetHandTrackingEnabled(
+        JNIEnv* /*env*/, jclass /*clazz*/, jboolean enabled) {
+    pthread_mutex_lock(&g_state.lock);
+    g_state.bare_hand_cv_enabled = (enabled == JNI_TRUE);
+    g_state.hand_cv_rearm_requested = true;
+    g_state.hand_cv_retry_timer = 0.0f;
+    g_state.hand_cv_retry_count = 0;
+    if (!g_state.bare_hand_cv_enabled) {
+        reset_single_hand_tracking_locked(g_state.hands[0]);
+        reset_single_hand_tracking_locked(g_state.hands[1]);
+    }
+    pthread_mutex_unlock(&g_state.lock);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_xreal_pikachuxr_PikaNative_nativeIsHandTrackingEnabled(
+        JNIEnv* /*env*/, jclass /*clazz*/) {
+    pthread_mutex_lock(&g_state.lock);
+    bool en = g_state.bare_hand_cv_enabled;
+    pthread_mutex_unlock(&g_state.lock);
+    return en ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_xreal_pikachuxr_PikaNative_nativeGetTrackedHandCount(
+        JNIEnv* /*env*/, jclass /*clazz*/) {
+    pthread_mutex_lock(&g_state.lock);
+    int cnt = (g_state.hands[0].tracked ? 1 : 0) + (g_state.hands[1].tracked ? 1 : 0);
+    pthread_mutex_unlock(&g_state.lock);
+    return cnt;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_xreal_pikachuxr_PikaNative_nativeIsPerceptionActive(
+        JNIEnv* /*env*/, jclass /*clazz*/) {
+    pthread_mutex_lock(&g_state.lock);
+    bool pa = g_nr.perception_active;
+    pthread_mutex_unlock(&g_state.lock);
+    return pa ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
 Java_com_xreal_pikachuxr_PikaNative_nativeOnSensorQuaternion(
         JNIEnv* /*env*/, jclass /*clazz*/, jfloat qx, jfloat qy, jfloat qz, jfloat qw) {
     pthread_mutex_lock(&g_state.lock);
-    g_state.sensor_quat = {qx, qy, qz, qw};
-    g_state.has_sensor_quat = true;
+    if (g_state.ext_glasses_connected) {
+        g_state.has_sensor_quat = false;
+    } else {
+        g_state.sensor_quat = {qx, qy, qz, qw};
+        g_state.has_sensor_quat = true;
+    }
     pthread_mutex_unlock(&g_state.lock);
 }
 
@@ -12012,6 +14874,45 @@ Java_com_xreal_pikachuxr_PikaNative_nativeUseBattleMove(
     pthread_mutex_unlock(&g_state.lock);
 }
 
+JNIEXPORT void JNICALL
+Java_com_xreal_pikachuxr_PikaNative_nativeSetBattleSpecies(
+        JNIEnv* /*env*/, jclass /*clazz*/, jint side, jint species_id) {
+    pthread_mutex_lock(&g_state.lock);
+    set_battle_species_locked((int)side, (int)species_id);
+    pthread_mutex_unlock(&g_state.lock);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_xreal_pikachuxr_PikaNative_nativeGetBattleSpecies(
+        JNIEnv* /*env*/, jclass /*clazz*/, jint side) {
+    pthread_mutex_lock(&g_state.lock);
+    if (!g_battle_roster_inited) {
+        g_battle_roster_inited = true;
+        g_state.combatants[0].species = BSPEC_PIKACHU;
+        g_state.combatants[1].species = BSPEC_CHARIZARD;
+    }
+    int sp = (side == 1) ? g_state.combatants[1].species : g_state.combatants[0].species;
+    pthread_mutex_unlock(&g_state.lock);
+    return sp;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_xreal_pikachuxr_PikaNative_nativeGetBattleMoveId(
+        JNIEnv* /*env*/, jclass /*clazz*/, jint slot_idx) {
+    pthread_mutex_lock(&g_state.lock);
+    if (!g_battle_roster_inited) {
+        g_battle_roster_inited = true;
+        g_state.combatants[0].species = BSPEC_PIKACHU;
+        g_state.combatants[1].species = BSPEC_CHARIZARD;
+    }
+    int s = (slot_idx < 0) ? 0 : ((slot_idx > 3) ? 3 : (int)slot_idx);
+    int mid = g_state.battle_active
+            ? g_state.combatants[0].moves[s]
+            : kSpeciesTable[g_state.combatants[0].species % NUM_BATTLE_SPECIES].default_moves[s];
+    pthread_mutex_unlock(&g_state.lock);
+    return mid;
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_xreal_pikachuxr_PikaNative_nativeGetStatusText(
         JNIEnv* env, jclass /*clazz*/) {
@@ -12023,9 +14924,130 @@ Java_com_xreal_pikachuxr_PikaNative_nativeGetStatusText(
 }
 
 JNIEXPORT void JNICALL
+Java_com_xreal_pikachuxr_PikaNative_nativeSetPreferNoElectrochromic(
+        JNIEnv* /*env*/, jclass /*clazz*/, jboolean prefer_no_ec) {
+    pthread_mutex_lock(&g_state.lock);
+    g_state.prefer_no_electrochromic = (prefer_no_ec == JNI_TRUE);
+    g_state.ec_sync_requested = false;
+    if (g_state.prefer_no_electrochromic) {
+        g_state.ec_guard_timer = 0.0f;
+        g_state.ec_guard_stage = 0;
+    }
+    sync_electrochromic_preference_locked();
+    pthread_mutex_unlock(&g_state.lock);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_xreal_pikachuxr_PikaNative_nativeIsPreferNoElectrochromic(
+        JNIEnv* /*env*/, jclass /*clazz*/) {
+    pthread_mutex_lock(&g_state.lock);
+    bool pref = g_state.prefer_no_electrochromic;
+    pthread_mutex_unlock(&g_state.lock);
+    return pref ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_xreal_pikachuxr_PikaNative_nativeOnGlassForegroundChanged(
+        JNIEnv* /*env*/, jclass /*clazz*/, jboolean in_foreground) {
+    pthread_mutex_lock(&g_state.lock);
+    g_state.glass_in_foreground = (in_foreground == JNI_TRUE);
+    if (g_state.glass_in_foreground && g_state.prefer_no_electrochromic) {
+        g_state.ec_guard_timer = 0.0f;
+        g_state.ec_guard_stage = 0;
+    }
+    sync_electrochromic_preference_locked();
+    pthread_mutex_unlock(&g_state.lock);
+}
+
+JNIEXPORT void JNICALL
 Java_com_xreal_pikachuxr_PikaNative_nativeStopSession(
         JNIEnv* env, jclass /*clazz*/) {
     stop_nrsdk_session(env);
+}
+
+JNIEXPORT void JNICALL
+Java_com_xreal_pikachuxr_PikaNative_nativeSetExternalGlassesConnected(
+        JNIEnv* /*env*/, jclass /*clazz*/, jboolean connected) {
+    pthread_mutex_lock(&g_state.lock);
+    g_state.ext_glasses_connected = (connected == JNI_TRUE);
+    if (g_state.ext_glasses_connected) {
+        g_state.has_sensor_quat = false;
+    }
+    pthread_mutex_unlock(&g_state.lock);
+}
+
+JNIEXPORT void JNICALL
+Java_com_xreal_pikachuxr_PikaNative_nativeSetDisplayRenderMode(
+        JNIEnv* /*env*/, jclass /*clazz*/, jint mode) {
+    pthread_mutex_lock(&g_state.lock);
+    int m = (int)mode;
+    if (m < 0) m = 0;
+    if (m > 2) m = 2;
+    g_state.display_render_mode = m;
+    pthread_mutex_unlock(&g_state.lock);
+}
+
+JNIEXPORT void JNICALL
+Java_com_xreal_pikachuxr_PikaNative_nativeSetMirrorGlassMode(
+        JNIEnv* /*env*/, jclass /*clazz*/, jboolean enabled) {
+    pthread_mutex_lock(&g_state.lock);
+    g_state.mirror_glass_bg_black = (enabled == JNI_TRUE);
+    pthread_mutex_unlock(&g_state.lock);
+}
+
+JNIEXPORT void JNICALL
+Java_com_xreal_pikachuxr_PikaNative_nativeSetGamepadInput(
+        JNIEnv* /*env*/, jclass /*clazz*/, jfloat lx, jfloat lz, jfloat rx, jfloat ry) {
+    pthread_mutex_lock(&g_state.lock);
+    g_state.gamepad_walk_input = {lx, 0.0f, lz};
+    g_state.gamepad_yaw_rate   = rx;
+    g_state.gamepad_pitch_rate = ry;
+    pthread_mutex_unlock(&g_state.lock);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_xreal_pikachuxr_PikaNative_nativeGetDiagnosticSummary(
+        JNIEnv* env, jclass /*clazz*/) {
+    char buf[4096];
+    pthread_mutex_lock(&g_state.lock);
+    int models_ready = 0;
+    for (int m = 0; m < NUM_MODELS; ++m) {
+        if (g_models[m].ready) models_ready++;
+    }
+    snprintf(buf, sizeof(buf),
+             "GPU: %s (%s)\n"
+             "GL_VERSION: %s | MAX_TEX_SIZE: %d\n"
+             "Viewport: %dx%d | RenderedFrames: %llu | SmoothFPS: %.1f\n"
+             "Shaders: skinned=%u prop=%u tex=%u hand=%u vfx=%u | ModelsReady: %d/%d\n"
+             "NRSDK: loader=%d session=%d apiRc=%d percActive=%d is6DoF=%d pid=%d percRc=%d has6DoFCand=%d wait6DoF=%d\n"
+             "Pose: has6DoF=%d anchored6DoF=%d headFrames=%u headPos=(%.3f, %.3f, %.3f) floorY=%.3f\n"
+             "Hands: cvEnabled=%d handFrames=%u h0=(trk=%d,j=%u,lay=%d) h1=(trk=%d,j=%u,lay=%d)\n"
+             "DisplayMode: renderMode=%d extGlasses=%d mirrorBlack=%d preferNoEc=%d ecOverridden=%d ecSaved=%d\n"
+             "PercGroup: %s\n"
+             "NebulaLibDir: %s\n"
+             "NebulaStageDir: %s\n"
+             "ServiceParamsLen: %zu | Status: %s",
+             g_diag_gl_renderer, g_diag_gl_vendor,
+             g_diag_gl_version, g_diag_max_tex_size,
+             g_diag_vp_w, g_diag_vp_h, (unsigned long long)g_diag_rendered_frames, g_diag_smooth_fps,
+             g_prog_skinned, g_prog_prop, g_prog_tex, g_prog_hand, g_prog_battle_vfx, models_ready, NUM_MODELS,
+             g_nr.loaded ? 1 : 0, g_nr.session_active ? 1 : 0, g_diag_last_api_rc,
+             g_nr.perception_active ? 1 : 0, g_diag_perc_is_6dof ? 1 : 0, g_diag_active_pid,
+             g_diag_last_perc_rc, g_diag_has_6dof_cand ? 1 : 0, g_perc_6dof_wait_attempts,
+             g_state.has_6dof_pose ? 1 : 0, g_state.anchored_6dof ? 1 : 0, g_state.head_pose_frames,
+             g_state.head_pose.m[12], g_state.head_pose.m[13], g_state.head_pose.m[14], g_state.floor_y,
+             g_state.bare_hand_cv_enabled ? 1 : 0, g_state.hand_frames,
+             g_state.hands[0].tracked ? 1 : 0, g_state.hands[0].joint_count, g_state.hands[0].detected_layout,
+             g_state.hands[1].tracked ? 1 : 0, g_state.hands[1].joint_count, g_state.hands[1].detected_layout,
+             g_state.display_render_mode, g_state.ext_glasses_connected ? 1 : 0,
+             g_state.mirror_glass_bg_black ? 1 : 0, g_state.prefer_no_electrochromic ? 1 : 0,
+             g_nr.ec_overridden ? 1 : 0, g_nr.saved_ec_level,
+             g_diag_perc_group[0] ? g_diag_perc_group : "(none)",
+             g_nebula_lib_dir[0] ? g_nebula_lib_dir : "(none)",
+             g_nebula_stage_dir[0] ? g_nebula_stage_dir : "(none)",
+             strlen(g_state.service_params), g_state.status_line);
+    pthread_mutex_unlock(&g_state.lock);
+    return env->NewStringUTF(buf);
 }
 
 } // extern "C"

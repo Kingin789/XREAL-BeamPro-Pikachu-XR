@@ -1,21 +1,27 @@
 package com.xreal.pikachuxr;
 
+import android.Manifest;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.content.res.AssetFileDescriptor;
 import com.xreal.sparrow.util.ServerNameHelper;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.BitmapRegionDecoder;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RadialGradient;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
+import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbManager;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
@@ -37,6 +43,7 @@ import java.lang.ref.WeakReference;
 import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
@@ -48,11 +55,17 @@ import java.util.Set;
 public final class PikaNative {
     private static final String TAG = "PikachuXR";
 
+    public static final int DISPLAY_MODE_FULL_3D   = 0; // 3840x1080 全宽3D SBS
+    public static final int DISPLAY_MODE_HALF_3D   = 1; // 1920x1080 半宽3D SBS
+    public static final int DISPLAY_MODE_SINGLE_2D = 2; // 1920x1080 2D空间单屏
+
     private static volatile boolean sDspEnvInjected = false;
     private static volatile boolean sLoaded = false;
     private static volatile String sNebulaLibDir = "";
     private static volatile String sNebulaStageDir = "";
     private static volatile String sLastServiceParams = "";
+    private static volatile String sInitialServiceParams = "";
+    private static volatile boolean sXrealOneLegacyBypassActive = false;
 
     private static HandlerThread sSessionThread;
     private static Handler sSessionHandler;
@@ -74,9 +87,14 @@ public final class PikaNative {
 
             if (ctx != null) {
                 String[] nebulaPkgs = new String[]{
+                        "dev.spacedesk.next",
+                        "com.universal.xrbase",
                         "com.xreal.evapro.nebula",
+                        "com.xreal.evapro.store",
                         "ai.nreal.evapro.nebula",
                         "ai.nreal.nebula.universal",
+                        "ai.nreal.nebula.mainland",
+                        "com.nreal.glasses",
                         "com.xreal.companion"
                 };
                 for (String pkg : nebulaPkgs) {
@@ -251,6 +269,10 @@ public final class PikaNative {
             if (!sLastServiceParams.isEmpty()) {
                 nativeSetServiceParams(sLastServiceParams);
             }
+            if (ctx != null) {
+                nativeSetPreferNoElectrochromic(isPreferNoElectrochromic(ctx));
+                nativeSetDisplayRenderMode(getDisplayRenderMode(ctx));
+            }
         } catch (Throwable t) {
             Log.e(TAG, "Failed to load libpikachu_mr.so", t);
         }
@@ -259,6 +281,64 @@ public final class PikaNative {
 
     public static boolean isLoaded() {
         return sLoaded;
+    }
+
+    public static boolean isXrealOneLegacyBypassActive() {
+        return sXrealOneLegacyBypassActive;
+    }
+
+    public static boolean isUsbDeviceXrealOneSeries(UsbDevice d) {
+        if (d == null || d.getVendorId() != 0x3318) return false;
+        int pid = d.getProductId();
+        if (pid >= 0x0435 && pid <= 0x043F) {
+            return true;
+        }
+        String prod = (d.getProductName() != null) ? d.getProductName().toUpperCase(Locale.US) : "";
+        return prod.contains("XREAL ONE") || prod.contains("ONE PRO") || prod.contains("XREAL 1S");
+    }
+
+    public static boolean isXrealOneSeriesUsbConnected(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            UsbManager um = (UsbManager) ctx.getSystemService(Context.USB_SERVICE);
+            if (um == null) return false;
+            Map<String, UsbDevice> map = um.getDeviceList();
+            if (map == null || map.isEmpty()) return false;
+            for (UsbDevice d : map.values()) {
+                if (isUsbDeviceXrealOneSeries(d)) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static boolean hasLogcatMcuProperty37Error() {
+        try {
+            String tail = PikaDiagnostics.readCurrentPidLogcatTail(110);
+            return tail.contains("Set Property 37 error") || tail.contains("Property 37 error");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void triggerXrealOneMcuBypassAndNotify(Context ctx, String reason) {
+        if (sXrealOneLegacyBypassActive) return;
+        sXrealOneLegacyBypassActive = true;
+        PikaDiagnostics.recordBreadcrumb("XREAL One X1 MCU Bypass activated: " + reason);
+        Log.w(TAG, "[XREAL One X1 Guard] Releasing legacy NRSDK USB MCU (" + reason + ") so built-in X1 3DoF/OSD stays unlocked");
+        stopSessionCleanly();
+        PikaMrControlActivity.notifyXrealOneDetectedFromAnyThread(reason);
+    }
+
+    public static boolean isCameraPermissionGranted(Context ctx) {
+        if (ctx == null || Build.VERSION.SDK_INT < 23) return true;
+        try {
+            return ctx.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable ignored) {
+            return true;
+        }
     }
 
     public static String extractServiceParamsFromIntent(Intent intent) {
@@ -276,6 +356,9 @@ public final class PikaNative {
     public static void setServiceParamsCached(String params) {
         String clean = (params != null) ? params : "";
         sLastServiceParams = clean;
+        if (!clean.isEmpty()) {
+            sInitialServiceParams = clean;
+        }
         if (sLoaded) {
             nativeSetServiceParams(clean);
         }
@@ -292,9 +375,22 @@ public final class PikaNative {
         if (!sLoaded || context == null) return;
         if (serviceParams != null && !serviceParams.isEmpty()) {
             setServiceParamsCached(serviceParams);
+        } else if (sLastServiceParams.isEmpty() && !sInitialServiceParams.isEmpty()) {
+            setServiceParamsCached(sInitialServiceParams);
         }
+
+        // XREAL One / One Pro / 1S (built-in X1 spatial chip) anti-OSD-lockout on non-Beam-Pro hosts:
+        if (!PikaEntryActivity.isGenuineXrealBeamProDevice()) {
+            if (isXrealOneSeriesUsbConnected(context)) {
+                triggerXrealOneMcuBypassAndNotify(context, "USB VID=0x3318 XREAL One / X1 detected");
+                return;
+            }
+            sXrealOneLegacyBypassActive = false;
+        }
+
         PikaGlassActivity activeGlass = PikaGlassActivity.getActiveInstance();
-        Context sessionCtx = (activeGlass != null) ? activeGlass : context;
+        android.app.Activity presHost = PikaGlassPresentation.getActiveHostActivity();
+        Context sessionCtx = (activeGlass != null) ? activeGlass : ((presHost != null) ? presHost : context);
         sActiveSessionCtxRef = new WeakReference<>(sessionCtx);
         sSessionLoopWanted = true;
         final int gen = ++sSessionGeneration;
@@ -304,17 +400,50 @@ public final class PikaNative {
         Handler h = getSessionHandler();
         h.removeCallbacksAndMessages(null);
         scheduleSessionAttempt(h, gen, 0, 0L);
+
+        // Self-check logcat at 1.7s & 3.8s for XREAL One MCU "Set Property 37 error"
+        if (!PikaEntryActivity.isGenuineXrealBeamProDevice()) {
+            final WeakReference<Context> ctxRef = new WeakReference<>(context.getApplicationContext());
+            h.postDelayed(() -> {
+                if (gen == sSessionGeneration && !sXrealOneLegacyBypassActive && hasLogcatMcuProperty37Error()) {
+                    triggerXrealOneMcuBypassAndNotify(ctxRef.get(), "Logcat Set Property 37 error @1.7s");
+                }
+            }, 1700L);
+            h.postDelayed(() -> {
+                if (gen == sSessionGeneration && !sXrealOneLegacyBypassActive && hasLogcatMcuProperty37Error()) {
+                    triggerXrealOneMcuBypassAndNotify(ctxRef.get(), "Logcat Set Property 37 error @3.8s");
+                }
+            }, 3800L);
+        }
     }
 
     private static void scheduleSessionAttempt(final Handler h, final int gen, final int attempt, long delayMs) {
         h.postDelayed(() -> {
-            if (!sSessionLoopWanted || gen != sSessionGeneration || !sLoaded) return;
+            if (!sSessionLoopWanted || gen != sSessionGeneration || !sLoaded || sXrealOneLegacyBypassActive) return;
             PikaGlassActivity activeGlass = PikaGlassActivity.getActiveInstance();
-            Context ctx = (activeGlass != null) ? activeGlass : sActiveSessionCtxRef.get();
+            android.app.Activity presHost = PikaGlassPresentation.getActiveHostActivity();
+            Context ctx = (activeGlass != null) ? activeGlass
+                    : ((presHost != null) ? presHost : sActiveSessionCtxRef.get());
             if (ctx == null) return;
-            if (attempt == 2 && !getServiceParamsCached().isEmpty()) {
-                Log.i(TAG, "Clearing stale service_params on attempt 2 for standalone Nebula Acceptor attach");
-                setServiceParamsCached("");
+
+            // Suspend retry counter while CAMERA permission prompt is open (do NOT clear common_service_params!)
+            if (!isCameraPermissionGranted(ctx) && attempt < 40) {
+                scheduleSessionAttempt(h, gen, attempt, 550L);
+                return;
+            }
+
+            boolean glassSurfaceReady = (activeGlass != null)
+                    || PikaGlassPresentation.isShowingOnGlasses()
+                    || (ctx instanceof PikaGlassActivity);
+            if (!glassSurfaceReady && PikaEntryActivity.hasExternalXrealDisplay(ctx) && attempt < 10) {
+                scheduleSessionAttempt(h, gen, attempt + 1, 150L);
+                return;
+            }
+
+            if (attempt == 3 && !getServiceParamsCached().isEmpty()) {
+                Log.i(TAG, "Clearing stale service_params on attempt 3 for standalone Nebula Acceptor attach");
+                sLastServiceParams = "";
+                nativeSetServiceParams("");
             }
             boolean ok = false;
             try {
@@ -327,6 +456,30 @@ public final class PikaNative {
             long nextDelay = (attempt < 14) ? 480L : 2000L;
             scheduleSessionAttempt(h, gen, attempt + 1, nextDelay);
         }, delayMs);
+    }
+
+    public static void ensureSessionActiveOrRetry(Context context) {
+        if (context == null || sXrealOneLegacyBypassActive) return;
+        if (!sLoaded) {
+            ensureLoaded(context);
+        }
+        if (!sLoaded) return;
+        PikaGlassActivity activeGlass = PikaGlassActivity.getActiveInstance();
+        android.app.Activity presHost = PikaGlassPresentation.getActiveHostActivity();
+        boolean glassReady = (activeGlass != null)
+                || PikaGlassPresentation.isShowingOnGlasses()
+                || (context instanceof PikaGlassActivity);
+        if (!glassReady && PikaEntryActivity.hasExternalXrealDisplay(context)) {
+            return;
+        }
+        Context targetCtx = (activeGlass != null) ? activeGlass : ((presHost != null) ? presHost : context);
+        try {
+            if (!nativeIsPerceptionActive()) {
+                nativeInitSession(targetCtx, getServiceParamsCached());
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "ensureSessionActiveOrRetry notice: " + t.getMessage());
+        }
     }
 
     public static void stopSessionCleanly() {
@@ -344,8 +497,72 @@ public final class PikaNative {
         }
     }
 
+    private static final String PREFS_NAME = "pikachu_xr_prefs";
+    private static final String KEY_PREFER_NO_EC = "prefer_no_electrochromic";
+    private static final String KEY_DISPLAY_RENDER_MODE = "display_render_mode";
+
+    public static int getDisplayRenderMode(Context ctx) {
+        if (ctx == null) return DISPLAY_MODE_FULL_3D;
+        try {
+            int m = ctx.getApplicationContext()
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .getInt(KEY_DISPLAY_RENDER_MODE, DISPLAY_MODE_FULL_3D);
+            return Math.max(0, Math.min(2, m));
+        } catch (Throwable ignored) {
+            return DISPLAY_MODE_FULL_3D;
+        }
+    }
+
+    public static void setDisplayRenderMode(Context ctx, int mode) {
+        int clamped = Math.max(0, Math.min(2, mode));
+        if (ctx != null) {
+            try {
+                ctx.getApplicationContext()
+                        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit()
+                        .putInt(KEY_DISPLAY_RENDER_MODE, clamped)
+                        .apply();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (sLoaded) {
+            nativeSetDisplayRenderMode(clamped);
+        }
+        PikaGlassPresentation.syncActiveRenderMode();
+        PikaGlassActivity.syncActiveRenderMode();
+    }
+
+    public static boolean isPreferNoElectrochromic(Context ctx) {
+        if (ctx == null) {
+            return sLoaded ? nativeIsPreferNoElectrochromic() : true;
+        }
+        try {
+            return ctx.getApplicationContext()
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .getBoolean(KEY_PREFER_NO_EC, true);
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    public static void setPreferNoElectrochromic(Context ctx, boolean preferNoEc) {
+        if (ctx != null) {
+            try {
+                ctx.getApplicationContext()
+                        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit()
+                        .putBoolean(KEY_PREFER_NO_EC, preferNoEc)
+                        .apply();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (sLoaded) {
+            nativeSetPreferNoElectrochromic(preferNoEc);
+        }
+    }
+
     // ========================================================================
-    // JNI Declarations (Implemented in pikachu_mr.cpp)
+    // JNI Declarations (Implemented in pikachu_mr.cpp — verified 1:1 post-build!)
     // ========================================================================
     public static native void nativeSetNebulaStageDir(String dir);
     public static native void nativeSetNebulaLibDir(String dir);
@@ -356,6 +573,9 @@ public final class PikaNative {
     public static native void nativeLoadFeelConfig(String configText);
     public static native void nativeUploadModelBytes(int modelSlot, byte[] pkmrBytes);
     public static native void nativeUploadTexture(int category, int index, Bitmap bitmap);
+    public static native boolean nativeAllocEmptyTexture2D(int category, int index, int width, int height);
+    public static native void nativeUploadTextureSubImage(int category, int index, int xoff, int yoff, Bitmap bitmap);
+    public static native void nativeFinalizeTextureMipmaps(int category, int index);
     public static native void nativeRenderStereoFrame(int width, int height);
     public static native void nativeRenderMonoFrame(int width, int height);
     public static native void nativePlayAnim(int animIdx);
@@ -366,6 +586,10 @@ public final class PikaNative {
     public static native void nativeTriggerUiAction(int actionId);
     public static native void nativeAdjustScale(float ratio);
     public static native void nativeSetHandVisMode(int mode);
+    public static native void nativeSetHandTrackingEnabled(boolean enabled);
+    public static native boolean nativeIsHandTrackingEnabled();
+    public static native int nativeGetTrackedHandCount();
+    public static native boolean nativeIsPerceptionActive();
     public static native void nativeOnSensorQuaternion(float qx, float qy, float qz, float qw);
     public static native void nativeOnTouchpad(int action, float normX, float normY, float dx, float dy);
     public static native int nativePollPendingEvent();
@@ -378,8 +602,33 @@ public final class PikaNative {
     public static native int nativeGetBattleQueuedMove();
     public static native void nativeQueueVoiceBattleMove(int moveId);
     public static native void nativeUseBattleMove(int moveId);
+    public static native void nativeSetBattleSpecies(int side, int speciesId);
+    public static native int nativeGetBattleSpecies(int side);
+    public static native int nativeGetBattleMoveId(int slotIdx);
     public static native String nativeGetStatusText();
+    public static native void nativeSetPreferNoElectrochromic(boolean preferNoEc);
+    public static native boolean nativeIsPreferNoElectrochromic();
+    public static native void nativeOnGlassForegroundChanged(boolean inForeground);
     public static native void nativeStopSession();
+    public static native void nativeSetExternalGlassesConnected(boolean connected);
+    public static native void nativeSetDisplayRenderMode(int mode);
+    public static native void nativeSetMirrorGlassMode(boolean enabled);
+    public static native void nativeSetGamepadInput(float lx, float lz, float rx, float ry);
+    public static native String nativeGetDiagnosticSummary();
+
+    public static final String[] BATTLE_SPECIES_LABELS = new String[]{
+        "⚡皮卡丘", "🔥喷火龙", "🌊水箭龟", "🍃妙蛙花", "🔮超梦"
+    };
+
+    public static final String[] BATTLE_MOVE_SHORT_LABELS = new String[]{
+        "⚡十万伏特", "🔥大字爆炎", "🌊高压水炮", "🍃飞叶风暴", "☄️流星群", "🔮精神强念",
+        "💨电光一闪", "🗡️铁尾",     "🔥喷射火焰", "🐉龙之爪",   "❄️冰冻光束", "🧪污泥炸弹", "💥伏特攻击"
+    };
+
+    public static final String[] BATTLE_MOVE_STROKE_HEX = new String[]{
+        "#FFE042", "#FF6B2B", "#38D8FF", "#42FA88", "#C45CFF", "#FF58D8",
+        "#8CF0FF", "#D8E4F8", "#FF8832", "#36F8B0", "#74F2FF", "#CA58FF", "#FFD028"
+    };
 
     // ========================================================================
     // 24 Interactive Skeletal Actions Metadata (Shared across Glasses & Phone)
@@ -473,18 +722,18 @@ public final class PikaNative {
         "🎾 捡回来啦！ · 皮卡丘把球欢快抱回你面前献宝啦~ Pika-Pika！",
         "🐿️ 松鼠式四足趴伏爬行 · 皮卡丘四肢着地翘尾张望、走走停停小碎步爬行嗅探！",
         "🥰 贴近你的手心撒娇 · 皮卡丘凑过来把小脸贴进手心蹭蹭~（手不稳或拿开即停）",
-        "🔥 强敌来袭！喷火龙降临！手势点击技能卡 或 喊「皮卡丘，使用十万伏特！」",
-        "⚡ 皮卡丘使出【十万伏特】！漫天雷霆轰击喷火龙 · 效果绝佳！！",
-        "💨 皮卡丘使出【电光一闪】！Z字白金残影极速冲撞喷火龙！",
-        "🗡️ 皮卡丘使出【铁尾】！金属银光空翻重劈喷火龙！",
-        "🌐 皮卡丘使出【电球】！超高压电浆球轰中喷火龙 · 效果绝佳！！",
-        "💥 语音奥义！皮卡丘使出【伏特攻击】！全身雷光猛撞 · 效果绝佳！！",
-        "🔥 喷火龙使出【喷射火焰】！炽热烈焰洪流席卷全场！",
-        "🔥 喷火龙使出【大字爆炎】！立体「大」字烈火焚烧袭来！",
-        "🐉 喷火龙使出【龙之爪】！翠绿龙焰利爪俯冲撕裂！",
-        "🌪️ 喷火龙使出【空气斩】！双翼掀起锋利苍白风刃！",
-        "🏆 对战胜利！皮卡丘击败了喷火龙！点击【再战一场】可挑战闪光黑喷火龙！",
-        "😵 皮卡丘体力耗尽… 点击【再战一场】或喊「再来一局」立即满血重战！",
+        "⚔️ 宝可梦空间对战开启！裸手点击技能卡/换宠 或 直接语音喊出招式！",
+        "⚡ 旗舰奥义【十万伏特】！三维分叉雷霆主干 + 锯齿电流激波轰击！",
+        "💨 先制突袭【电光一闪】！Z字白金残影极速冲撞对手！",
+        "🗡️ 钢系重击【铁尾】！金属铬银光泽 360° 空翻重劈！",
+        "🌐 高压电浆球激射而出，正面轰击对手！",
+        "💥 语音奥义【伏特攻击】！全身包裹黄金雷盾无畏猛撞！",
+        "🔥 炽热吐息【喷射火焰】！高温烈焰洪流席卷战场！",
+        "🔥 旗舰奥义【大字爆炎】！五柱立体「大」字火墙旋转拍击烙印！",
+        "🐉 龙系利爪【龙之爪】！翠绿龙焰双爪凌空撕裂！",
+        "🌪️ 苍白风刃破空斩击！",
+        "🏆 对战胜利！慢镜头击倒达成！点击【再战一场】解锁异色宝可梦！",
+        "😵 我方宝可梦体力耗尽… 点击【再战一场】或喊「再来一局」满血重战！",
         "🤔 默契歪头模仿 · 你歪头看皮卡丘，它也好奇歪着小脑袋学你~ Pi…ka？",
         "☝️ 已锁定你的指挥指尖！现在手指绕一圈，指挥皮卡丘【360°后空翻】！",
         "🤸 训犬指令达成！指尖绕圈指挥 → 皮卡丘漂亮完成【360°后空翻】！",
@@ -492,7 +741,19 @@ public final class PikaNative {
         "🐶 训犬手势【坐下！】 · 皮卡丘收腿端正坐好，竖耳摇尾乖乖等指令！",
         "🐶 训犬手势【趴下！】 · 皮卡丘顺从四肢贴地趴好（再压手一次可指挥打滚！）",
         "🔄 训犬连招【打滚！】 · 皮卡丘在地上开心 360° 翻滚一圈起身欢呼！",
-        "🐾 训犬手势【过来！】 · 皮卡丘四足飞奔跑到你面前乖巧坐好啦！"
+        "🐾 训犬手势【过来！】 · 皮卡丘四足飞奔跑到你面前乖巧坐好啦！",
+        "⚡ 已切换【皮卡丘】登场参战！电系极速先攻 · 十万伏特就绪！",
+        "🔥 已切换【喷火龙】振翅降临！火/飞行系 · 大字爆炎与流星群就绪！",
+        "🌊 已切换【水箭龟】重装上阵！水系重炮 · 高压水炮与冰冻光束就绪！",
+        "🍃 已切换【妙蛙花】觉醒登场！草/毒系 · 140叶飞叶风暴与污泥炸弹就绪！",
+        "🔮 已切换【传说宝可梦·超梦】降临！超能系 · 精神强念全属性制霸！",
+        "❄️🧪 元素特攻命中！寒霜冰冻光束 / 剧毒污泥炸弹席卷目标！",
+        "❄️ 身体被 3D 多面体寒冰结晶彻底冻结，本回合无法动弹！",
+        "⚡ 全身麻痹电弧乱窜，身体发麻无法使出招式！",
+        "🌊 旗舰奥义【高压水炮】！菲涅尔折射水芯 + 双螺旋泡沫水柱轰击！",
+        "🍃 旗舰奥义【飞叶风暴】！140 片发光叶脉利刃龙卷风席卷全场！",
+        "☄️ 旗舰奥义【流星群】！暗紫空间裂隙洞开 · 八连龙焰陨石饱和轰炸！",
+        "🔮 旗舰奥义【精神强念】！目标失重悬浮 · 三轴全息力场环坍缩重砸！"
     };
 
     private static final String[] WRIST_LABELS = new String[]{
@@ -503,29 +764,41 @@ public final class PikaNative {
     };
 
     private static final String[] MODEL_ASSET_FILES = new String[]{
-        "models/pikachu_m.pkmr",    // 0: Male Pikachu (48 bones)
-        "models/pikachu_f.pkmr",    // 1: Female Heart-Tail Pikachu (48 bones)
-        "models/spirit_beast.pkmr", // 2: Auto-Rigged Non-Humanoid Creature (37 bones)
-        "models/charizard.pkmr"     // 3: Auto-Rigged Enemy Boss Charizard (37 dragon bones)
+        "models/pikachu_m.pkmr",      // 0: Male Pikachu (48 bones)
+        "models/pikachu_f.pkmr",      // 1: Female Heart-Tail Pikachu (48 bones)
+        "models/spirit_beast.pkmr",   // 2: Auto-Rigged Non-Humanoid Creature (37 bones)
+        "models/charizard.pkmr",      // 3: Legacy Charizard Fallback
+        "models/btl_charizard.pkmr",  // 4: Official 3DS Charizard (63 bones + 7 PKMA clips)
+        "models/btl_blastoise.pkmr",  // 5: Official 3DS Blastoise (44 bones + 7 PKMA clips)
+        "models/btl_venusaur.pkmr",   // 6: Official 3DS Venusaur  (58 bones + 7 PKMA clips)
+        "models/btl_mewtwo.pkmr"      // 7: Official 3DS Mewtwo    (55 bones + 7 PKMA clips)
     };
 
     private static final String[] CHAR_TEX_FILES = new String[]{
-        "textures/pika_body.png",           // 0
-        "textures/pika_cheek.png",          // 1
-        "textures/pika_mouth.png",          // 2
-        "textures/pika_eye.png",            // 3
-        "textures/pika_body_nor.png",       // 4
-        "textures/shiny_body.png",          // 5
-        "textures/shiny_cheek.png",         // 6
-        "textures/shiny_mouth.png",         // 7
-        "textures/shiny_eye.png",           // 8
-        "textures/spirit_body.png",         // 9
-        "textures/charizard_body_a.png",    // 10: Normal Orange Charizard BodyA
-        "textures/charizard_body_b.png",    // 11: Normal Orange Charizard BodyB (Wings/Head)
-        "textures/charizard_eye.png",       // 12: Normal Orange Charizard 4-Row Eye Atlas
-        "textures/charizard_shiny_a.png",   // 13: Shiny Black Charizard BodyA
-        "textures/charizard_shiny_b.png",   // 14: Shiny Black Charizard BodyB
-        "textures/charizard_shiny_eye.png"  // 15: Shiny Black Charizard 4-Row Eye Atlas
+        "textures/pika_body.png",            // 0
+        "textures/pika_cheek.png",           // 1
+        "textures/pika_mouth.png",           // 2
+        "textures/pika_eye.png",             // 3
+        "textures/pika_body_nor.png",        // 4
+        "textures/shiny_body.png",           // 5
+        "textures/shiny_cheek.png",          // 6
+        "textures/shiny_mouth.png",          // 7
+        "textures/shiny_eye.png",            // 8
+        "textures/spirit_body.png",          // 9
+        "textures/charizard_body_a.png",     // 10
+        "textures/charizard_body_b.png",     // 11
+        "textures/charizard_eye.png",        // 12
+        "textures/charizard_shiny_a.png",    // 13
+        "textures/charizard_shiny_b.png",    // 14
+        "textures/charizard_shiny_eye.png",  // 15
+        "textures/btl_charizard.png",        // 16: Official 3DS 1024x1024 Charizard Atlas
+        "textures/btl_charizard_shiny.png",  // 17: Official 3DS Shiny Black Charizard Atlas
+        "textures/btl_blastoise.png",        // 18: Official 3DS 1024x1024 Blastoise Atlas
+        "textures/btl_blastoise_shiny.png",  // 19: Official 3DS Shiny Blastoise Atlas
+        "textures/btl_venusaur.png",         // 20: Official 3DS 1024x1024 Venusaur Cutout Atlas
+        "textures/btl_venusaur_shiny.png",   // 21: Official 3DS Shiny Golden Venusaur Atlas
+        "textures/btl_mewtwo.png",           // 22: Official 3DS 1024x1024 Mewtwo Atlas
+        "textures/btl_mewtwo_shiny.png"      // 23: Official 3DS Shiny Emerald Mewtwo Atlas
     };
 
     private static byte[] readAssetBytes(Context ctx, String assetPath) throws Exception {
@@ -571,6 +844,87 @@ public final class PikaNative {
         }
     }
 
+    @SuppressWarnings("deprecation")
+    private static void uploadSingleTextureAssetSafe(Context ctx, int category, int index, String assetPath) {
+        final int TILE_MAX = 4096;
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            try (InputStream bis = ctx.getAssets().open(assetPath)) {
+                BitmapFactory.decodeStream(bis, null, bounds);
+            }
+            int fullW = bounds.outWidth;
+            int fullH = bounds.outHeight;
+            if (fullW <= 0 || fullH <= 0) return;
+
+            // >4K Chunked Streaming Path: prevents Android Canvas/Bitmap >100MB OOM & GL driver stalls!
+            if (fullW > TILE_MAX || fullH > TILE_MAX) {
+                if (nativeAllocEmptyTexture2D(category, index, fullW, fullH)) {
+                    try (InputStream ris = ctx.getAssets().open(assetPath)) {
+                        BitmapRegionDecoder brd = BitmapRegionDecoder.newInstance(ris, false);
+                        if (brd != null) {
+                            try {
+                                BitmapFactory.Options tileOpts = new BitmapFactory.Options();
+                                tileOpts.inScaled = false;
+                                tileOpts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                                Rect rect = new Rect();
+                                for (int y = 0; y < fullH; y += TILE_MAX) {
+                                    int th = Math.min(TILE_MAX, fullH - y);
+                                    for (int x = 0; x < fullW; x += TILE_MAX) {
+                                        int tw = Math.min(TILE_MAX, fullW - x);
+                                        rect.set(x, y, x + tw, y + th);
+                                        Bitmap tile = brd.decodeRegion(rect, tileOpts);
+                                        if (tile != null) {
+                                            if (tile.getConfig() != Bitmap.Config.ARGB_8888) {
+                                                Bitmap conv = tile.copy(Bitmap.Config.ARGB_8888, false);
+                                                tile.recycle();
+                                                tile = conv;
+                                            }
+                                            if (tile != null) {
+                                                nativeUploadTextureSubImage(category, index, x, y, tile);
+                                                tile.recycle();
+                                            }
+                                        }
+                                    }
+                                }
+                                nativeFinalizeTextureMipmaps(category, index);
+                                Log.i(TAG, "Streamed >4K texture [" + assetPath + "] " + fullW + "x" + fullH + " in 4096px tiles");
+                                return;
+                            } finally {
+                                brd.recycle();
+                            }
+                        }
+                    }
+                }
+            }
+
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inScaled = false;
+            opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+            int sample = 1;
+            while ((fullW / sample) > TILE_MAX || (fullH / sample) > TILE_MAX) {
+                sample *= 2;
+            }
+            opts.inSampleSize = sample;
+            try (InputStream is = ctx.getAssets().open(assetPath)) {
+                Bitmap bmp = BitmapFactory.decodeStream(is, null, opts);
+                if (bmp != null) {
+                    if (bmp.getConfig() != Bitmap.Config.ARGB_8888) {
+                        Bitmap conv = bmp.copy(Bitmap.Config.ARGB_8888, false);
+                        bmp.recycle();
+                        bmp = conv;
+                    }
+                    if (bmp != null) {
+                        nativeUploadTexture(category, index, bmp);
+                        bmp.recycle();
+                    }
+                }
+            }
+        } catch (Throwable err) {
+            Log.w(TAG, "Character texture load notice (" + assetPath + "): " + err.getMessage());
+        }
+    }
+
     public static void uploadModelsAndTextures(Context ctx) {
         if (!sLoaded) return;
         loadFeelConfigFromAssetsOrOverride(ctx);
@@ -589,103 +943,136 @@ public final class PikaNative {
         }
 
         // 2. Upload 24 Crisp Action Telemetry Info Cards (category 0)
-        for (int i = 0; i < ACTION_CARDS.length; i++) {
-            Bitmap bmp = createInfoCardBitmap(ACTION_CARDS[i][0], ACTION_CARDS[i][1], ACTION_CARDS[i][2]);
-            nativeUploadTexture(0, i, bmp);
-            bmp.recycle();
-        }
-
-        // 3. Upload 12 Top Spatial Control Buttons (category 1)
-        for (int b = 0; b < SPATIAL_BUTTON_LABELS.length; b++) {
-            Bitmap bmp = createButtonBitmap(SPATIAL_BUTTON_LABELS[b], b);
-            nativeUploadTexture(1, b, bmp);
-            bmp.recycle();
-        }
-
-        // 4. Upload 16 Live Touch & Bare-Hand Gesture Banners (category 2)
-        for (int g = 0; g < GESTURE_BANNERS.length; g++) {
-            Bitmap bmp = createGestureBannerBitmap(GESTURE_BANNERS[g], g);
-            nativeUploadTexture(2, g, bmp);
-            bmp.recycle();
-        }
-
-        // 5. Upload 4 Left-Palm Wrist Menu Pills (category 3)
-        for (int w = 0; w < WRIST_LABELS.length; w++) {
-            Bitmap bmp = createWristMenuBitmap(WRIST_LABELS[w], w);
-            nativeUploadTexture(3, w, bmp);
-            bmp.recycle();
-        }
-
-        // 6. Upload Character Skin & Expression Atlas Textures (category 4)
+        // 2. UploadCharacter Skin & Expression Atlas Textures (category 4, with >4K chunked streaming!)
         if (ctx != null) {
-            BitmapFactory.Options opts = new BitmapFactory.Options();
-            opts.inScaled = false;
-            opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
             for (int t = 0; t < CHAR_TEX_FILES.length; t++) {
-                try (InputStream is = ctx.getAssets().open(CHAR_TEX_FILES[t])) {
-                    Bitmap bmp = BitmapFactory.decodeStream(is, null, opts);
-                    if (bmp != null) {
-                        if (bmp.getConfig() != Bitmap.Config.ARGB_8888) {
-                            Bitmap conv = bmp.copy(Bitmap.Config.ARGB_8888, false);
-                            bmp.recycle();
-                            bmp = conv;
-                        }
-                        if (bmp != null) {
-                            nativeUploadTexture(4, t, bmp);
-                            bmp.recycle();
-                        }
-                    }
-                } catch (Throwable err) {
-                    Log.w(TAG, "Character texture load notice (" + CHAR_TEX_FILES[t] + "): " + err.getMessage());
-                }
+                uploadSingleTextureAssetSafe(ctx, 4, t, CHAR_TEX_FILES[t]);
             }
         }
 
-        // 7. Upload 2 Top Crystal Triangle Toggle Gems (category 5: 0 = ▼, 1 = ▲)
+        // 3. Upload 2 Top Crystal Triangle Toggle Gems (category 5: 0 = ▼, 1 = ▲)
         for (int t = 0; t < 2; t++) {
             Bitmap tbmp = createToggleTriBitmap(t == 1);
             nativeUploadTexture(5, t, tbmp);
             tbmp.recycle();
         }
 
-        // 8. Upload 15 Pokémon Battle 3D Move Cards, Nameplates & Voice Queue Pills (category 6)
-        String[][] battleCards = new String[][]{
-            {"⚡ 十万伏特", "电系 · 威力95 · 效果绝佳!", "#FFE042", "#3A2B08"},
-            {"💨 电光一闪", "一般 · 威力65 · Z字疾冲!", "#8CF0FF", "#0E2A38"},
-            {"🗡️ 铁尾",     "钢系 · 威力100 · 空翻重劈!", "#D8E4F8", "#202636"},
-            {"🌐 电球",     "电系 · 威力85 · 效果绝佳!", "#FFB838", "#36200A"},
-            {"🔄 再战一场", "满血重战 / 挑战闪光喷火龙", "#52FA9E", "#103322"},
-            {"🏳️ 退出对战", "返回日常陪伴", "#FF8FA8", "#321420"}
+        // 4. Upload All Localized 3D Spatial UI Cards, Buttons, Wrist Pills, Banners & 53 Battle Cards!
+        sPendingUiTexReload = false;
+        uploadUiTexturesForLang(ctx);
+    }
+
+    private static volatile boolean sPendingUiTexReload = false;
+
+    public static void requestReloadUiTextures() {
+        sPendingUiTexReload = true;
+    }
+
+    public static void pollAndReloadUiTexturesIfNeeded(Context ctx) {
+        if (!sPendingUiTexReload || !sLoaded) return;
+        sPendingUiTexReload = false;
+        uploadUiTexturesForLang(ctx);
+    }
+
+    public static void uploadUiTexturesForLang(Context ctx) {
+        if (!sLoaded) return;
+        int lang = PikaI18n.getLang(ctx);
+
+        // Category 0: 24 Action Telemetry Info Cards
+        String[][] cards = PikaI18n.getActionCards(lang);
+        for (int i = 0; i < cards.length; i++) {
+            Bitmap bmp = createInfoCardBitmap(cards[i][0], cards[i][1], cards[i][2]);
+            nativeUploadTexture(0, i, bmp);
+            bmp.recycle();
+        }
+
+        // Category 1: 13 Top Spatial Control Buttons
+        String[] spBtns = PikaI18n.getSpatialButtonLabels(lang);
+        for (int b = 0; b < spBtns.length; b++) {
+            Bitmap bmp = createButtonBitmap(spBtns[b], b);
+            nativeUploadTexture(1, b, bmp);
+            bmp.recycle();
+        }
+
+        // Category 2: 68 Live Touch & Bare-Hand Gesture Banners
+        String[] banners = PikaI18n.getGestureBanners(lang, GESTURE_BANNERS);
+        for (int g = 0; g < banners.length; g++) {
+            Bitmap bmp = createGestureBannerBitmap(banners[g], g);
+            nativeUploadTexture(2, g, bmp);
+            bmp.recycle();
+        }
+
+        // Category 3: 4 Left-Palm Wrist Menu Pills
+        String[] wrists = PikaI18n.getWristLabels(lang);
+        for (int w = 0; w < wrists.length; w++) {
+            Bitmap bmp = createWristMenuBitmap(wrists[w], w);
+            nativeUploadTexture(3, w, bmp);
+            bmp.recycle();
+        }
+
+        // Category 6: 53 Pokémon Battle 3D Move Cards, Switcher Pills, Nameplates, Status Badges & Voice Queue Pills
+        String[] mvShort = PikaI18n.getBattleMoveShortLabels(lang);
+        String[] mvSubs  = PikaI18n.getBattleMoveSubDescs(lang);
+        String[] moveBgHex = new String[]{
+            "#3A2B08", "#3A1408", "#08283C", "#0C321C", "#240E3A", "#340E30",
+            "#0E2A38", "#202636", "#361808", "#0C3026", "#0C2C3A", "#2A1038", "#3B2606"
         };
-        for (int bc = 0; bc < battleCards.length; bc++) {
-            Bitmap bbmp = createBattleMoveCardBitmap(battleCards[bc][0], battleCards[bc][1],
-                                                     battleCards[bc][2], battleCards[bc][3]);
+        for (int bc = 0; bc < 13; bc++) {
+            Bitmap bbmp = createBattleMoveCardBitmap(mvShort[bc], mvSubs[bc],
+                    BATTLE_MOVE_STROKE_HEX[bc], moveBgHex[bc]);
             nativeUploadTexture(6, bc, bbmp);
             bbmp.recycle();
         }
+        String[] remTxt = PikaI18n.rematchCardText(lang);
+        Bitmap remBmp = createBattleMoveCardBitmap(remTxt[0], remTxt[1], "#52FA9E", "#103322");
+        nativeUploadTexture(6, 13, remBmp);
+        remBmp.recycle();
 
-        String[][] nameplates = new String[][]{
-            {"⚡ 皮卡丘  Lv.50",        "#FFE047", "#261E0C"},
-            {"🔥 喷火龙  Lv.52",        "#FF7B38", "#2E150A"},
-            {"✨ 闪光黑喷火龙  Lv.58",  "#FF5268", "#1E1428"}
-        };
-        for (int np = 0; np < nameplates.length; np++) {
-            Bitmap nbmp = createBattleNameplateBitmap(nameplates[np][0], nameplates[np][1], nameplates[np][2]);
-            nativeUploadTexture(6, 6 + np, nbmp);
-            nbmp.recycle();
+        String[] exTxt = PikaI18n.exitBattleCardText(lang);
+        Bitmap exBmp = createBattleMoveCardBitmap(exTxt[0], exTxt[1], "#FF8FA8", "#321420");
+        nativeUploadTexture(6, 14, exBmp);
+        exBmp.recycle();
+
+        String[] specStroke = {"#FFE047", "#FF7838", "#42D4FF", "#48F58E", "#E068FF"};
+        String[] specBg     = {"#2A200A", "#2E150A", "#0C2438", "#0E2E1C", "#281238"};
+        for (int sp = 0; sp < 5; sp++) {
+            Bitmap pBmp = createBattleNameplateBitmap(PikaI18n.switcherPillText(lang, false, sp), specStroke[sp], specBg[sp]);
+            nativeUploadTexture(6, 15 + sp, pBmp);
+            pBmp.recycle();
+
+            Bitmap eBmp = createBattleNameplateBitmap(PikaI18n.switcherPillText(lang, true, sp), specStroke[sp], specBg[sp]);
+            nativeUploadTexture(6, 20 + sp, eBmp);
+            eBmp.recycle();
         }
 
-        String[] voiceBadges = new String[]{
-            "🎙️ 语音就绪：喊「皮卡丘，使用十万伏特 / 电光一闪 / 铁尾 / 电球」",
-            "🎙️ 下一回合已语音锁定：【⚡ 十万伏特】！",
-            "🎙️ 下一回合已语音锁定：【💨 电光一闪】！",
-            "🎙️ 下一回合已语音锁定：【🗡️ 铁尾】！",
-            "🎙️ 下一回合已语音锁定：【🌐 电球】！",
-            "🎙️ 下一回合已语音锁定：【💥 伏特攻击】！"
-        };
-        for (int vb = 0; vb < voiceBadges.length; vb++) {
-            Bitmap vbmp = createGestureBannerBitmap(voiceBadges[vb], vb > 0 ? 2 : 0);
-            nativeUploadTexture(6, 9 + vb, vbmp);
+        String[] shinyStroke = {"#FFB838", "#FF5268", "#B66CFF", "#FFE24A", "#58FFA0"};
+        String[] shinyBg     = {"#2C1E0A", "#1E1428", "#221234", "#2A240C", "#102E20"};
+        for (int sp = 0; sp < 5; sp++) {
+            Bitmap nBmp = createBattleNameplateBitmap(PikaI18n.nameplateText(lang, false, sp), specStroke[sp], specBg[sp]);
+            nativeUploadTexture(6, 25 + sp, nBmp);
+            nBmp.recycle();
+
+            Bitmap sBmp = createBattleNameplateBitmap(PikaI18n.nameplateText(lang, true, sp), shinyStroke[sp], shinyBg[sp]);
+            nativeUploadTexture(6, 30 + sp, sBmp);
+            sBmp.recycle();
+        }
+
+        String[] stBadges = PikaI18n.statusBadgeLabels(lang);
+        String[] stStroke = {"#FF6828", "#5CE8FF", "#FFE038", "#D44CFF"};
+        String[] stBg     = {"#3A1208", "#0A2A38", "#362A08", "#2C0E3A"};
+        for (int sb = 0; sb < 4; sb++) {
+            Bitmap bBmp = createBattleNameplateBitmap(stBadges[sb], stStroke[sb], stBg[sb]);
+            nativeUploadTexture(6, 35 + sb, bBmp);
+            bBmp.recycle();
+        }
+
+        Bitmap idleVoiceBmp = createGestureBannerBitmap(PikaI18n.idleVoiceBannerText(lang), 0);
+        nativeUploadTexture(6, 39, idleVoiceBmp);
+        idleVoiceBmp.recycle();
+
+        for (int m = 0; m < 13; m++) {
+            Bitmap vbmp = createGestureBannerBitmap(PikaI18n.queuedVoiceBannerText(lang, mvShort[m]), 2);
+            nativeUploadTexture(6, 40 + m, vbmp);
             vbmp.recycle();
         }
     }
@@ -714,10 +1101,18 @@ public final class PikaNative {
         p.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
         p.setTextAlign(Paint.Align.CENTER);
         p.setTextSize(54f);
+        float tw = p.measureText(title);
+        if (tw > w - 44f && tw > 1f) {
+            p.setTextSize(54f * (w - 44f) / tw);
+        }
         p.setColor(Color.WHITE);
         c.drawText(title, w * 0.5f, 88f, p);
 
         p.setTextSize(32f);
+        float sw = p.measureText(sub);
+        if (sw > w - 44f && sw > 1f) {
+            p.setTextSize(32f * (w - 44f) / sw);
+        }
         p.setColor(Color.parseColor(strokeHex));
         c.drawText(sub, w * 0.5f, 146f, p);
         return bmp;
@@ -742,6 +1137,10 @@ public final class PikaNative {
         p.setStyle(Paint.Style.FILL);
         p.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
         p.setTextSize(46f);
+        float nw = p.measureText(text);
+        if (nw > w - 44f && nw > 1f) {
+            p.setTextSize(46f * (w - 44f) / nw);
+        }
         p.setTextAlign(Paint.Align.CENTER);
         p.setColor(Color.WHITE);
         Paint.FontMetrics fm = p.getFontMetrics();
@@ -817,16 +1216,22 @@ public final class PikaNative {
         p.setStyle(Paint.Style.FILL);
         p.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
         p.setTextSize(54f);
+        float t1 = p.measureText(title);
+        if (t1 > w - 88f && t1 > 1f) p.setTextSize(54f * (w - 88f) / t1);
         p.setColor(Color.rgb(255, 244, 178));
         c.drawText(title, 44f, 96f, p);
 
         p.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
         p.setTextSize(37f);
+        float t2 = p.measureText(meta);
+        if (t2 > w - 88f && t2 > 1f) p.setTextSize(37f * (w - 88f) / t2);
         p.setColor(Color.rgb(255, 198, 92));
         c.drawText(meta, 44f, 178f, p);
 
         p.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.NORMAL));
         p.setTextSize(31f);
+        float t3 = p.measureText(desc);
+        if (t3 > w - 88f && t3 > 1f) p.setTextSize(31f * (w - 88f) / t3);
         p.setColor(Color.rgb(236, 232, 224));
         c.drawText(desc, 44f, 262f, p);
         return bmp;
@@ -953,6 +1358,10 @@ public final class PikaNative {
         p.setStyle(Paint.Style.FILL);
         p.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
         p.setTextSize(62f);
+        float ww = p.measureText(label);
+        if (ww > w - 44f && ww > 1f) {
+            p.setTextSize(62f * (w - 44f) / ww);
+        }
         p.setTextAlign(Paint.Align.CENTER);
         p.setColor(Color.rgb(255, 250, 238));
         Paint.FontMetrics fm = p.getFontMetrics();
@@ -993,7 +1402,8 @@ public final class PikaNative {
         1790, 1920, 1150, 1130, 1160, 3390, 2170, 910, 1990
     };
 
-    private static SoundPool sVoicePool;
+    private static volatile Context sAudioAppCtx;
+    private static XrealAudioRouter.UsbDirectSoundPool sVoicePool;
     private static final int[] sVoiceSoundIds = new int[PIKACHU_VOICE_FILES.length];
     private static final boolean[] sVoiceReady = new boolean[PIKACHU_VOICE_FILES.length];
     private static volatile boolean sVoicePoolInitialized = false;
@@ -1024,21 +1434,23 @@ public final class PikaNative {
     public static void prewarmAudioAsync(final Context ctx) {
         if (ctx == null) return;
         final Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
-        getAudioWorkerHandler().post(() -> initVoiceSoundPool(appCtx));
+        getAudioWorkerHandler().post(() -> {
+            initVoiceSoundPool(appCtx);
+            // Pre-synthesize the 6 Flagship Dual-Layer Skill PCM buffers off-thread for 0ms first-cast latency!
+            for (int sfxId = 0; sfxId <= 5; sfxId++) {
+                ensureDualLayerSkillPcmCached(sfxId, false);
+            }
+            ensureDualLayerSkillPcmCached(0, true);
+        });
     }
 
     public static synchronized void initVoiceSoundPool(Context ctx) {
         if (sVoicePoolInitialized || ctx == null) return;
         try {
             Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
-            AudioAttributes attrs = new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_GAME)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build();
-            sVoicePool = new SoundPool.Builder()
-                    .setMaxStreams(4)
-                    .setAudioAttributes(attrs)
-                    .build();
+            sAudioAppCtx = appCtx;
+            XrealAudioRouter.init(appCtx);
+            sVoicePool = new XrealAudioRouter.UsbDirectSoundPool(appCtx, 6);
             sVoicePool.setOnLoadCompleteListener((pool, sampleId, status) -> {
                 if (status == 0) {
                     for (int i = 0; i < sVoiceSoundIds.length; i++) {
@@ -1174,7 +1586,7 @@ public final class PikaNative {
                     sCachedVibrator = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
                 }
                 if (sCachedVibrator != null && sCachedVibrator.hasVibrator()) {
-                    long dur = (type == 9) ? 85L : ((type == 3) ? 26L : (type == 6 ? 70L : (type == 2 ? 24L : 18L)));
+                    long dur = (type == 10) ? 78L : ((type == 9) ? 85L : ((type == 3) ? 26L : (type == 6 ? 70L : (type == 2 ? 24L : 18L))));
                     if (Build.VERSION.SDK_INT >= 26) {
                         sCachedVibrator.vibrate(VibrationEffect.createOneShot(dur, VibrationEffect.DEFAULT_AMPLITUDE));
                     } else {
@@ -1190,10 +1602,17 @@ public final class PikaNative {
         // 2. Play Authentic Real Pikachu Voice Clip via Zero-Latency SoundPool (for Pikachu Forms 0, 1, 2)
         int curForm = sLoaded ? nativeGetCurrentForm() : 0;
         boolean playedRealVoice = false;
-        if (curForm != 3 && sVoicePool != null) {
-            int clipIdx = selectPikachuVoiceClip(type, arg);
+        boolean pikaCastingUltimate = (type == 10 && (arg & 0x40) != 0);
+        if (curForm != 3 && sVoicePool != null && (type != 10 || pikaCastingUltimate)) {
+            int clipIdx;
+            if (pikaCastingUltimate) {
+                int sfxId = arg & 0x1F;
+                clipIdx = (sfxId == 0 || sfxId == 10) ? 6 : ((sfxId == 8) ? 8 : 7);
+            } else {
+                clipIdx = selectPikachuVoiceClip(type, arg);
+            }
             if (clipIdx >= 0 && clipIdx < sVoiceSoundIds.length && sVoiceSoundIds[clipIdx] != 0 && sVoiceReady[clipIdx]) {
-                boolean allowInterrupt = (type == 6) ||
+                boolean allowInterrupt = (type == 6) || pikaCastingUltimate ||
                                          (type == 3 && arg == 102 && nowMs > sVoiceStartMs + 300L) ||
                                          (type == 1 && arg == 115) ||
                                          (type == 1 && arg < 24 && arg != 2 && arg != 11 && arg != 12 && arg != 13 && nowMs > sVoiceStartMs + 350L);
@@ -1229,95 +1648,488 @@ public final class PikaNative {
             return; // Keep Spirit Beast quiet during passive idle timer
         }
 
-        boolean needLayeredElectricOrUi = (!playedRealVoice) || (type == 3) || (type == 6) || (type == 7);
+        boolean needLayeredElectricOrUi = (!playedRealVoice) || (type == 3) || (type == 6) || (type == 7) || (type == 10);
         if (!needLayeredElectricOrUi) return;
 
-        // 3. Zero-Thread-Spawn Cached SynthSFX Playback on PikaAudioWorker!
+        // 3. Zero-Thread-Spawn Cached SynthSFX / Dual-Layer PokemonAudioEngine Playback on PikaAudioWorker!
         playCachedSynthSfxOnWorker(type, arg, playedRealVoice);
+    }
+
+    // ========================================================================
+    // PokemonAudioEngine: Dual-Layer Real-Time Procedural Audio Synthesizer
+    // Layer 1: Handheld Retro Electronic Oscillator (Square / Triangle / Sawtooth / Flute / Theremin)
+    // Layer 2: Modern Physical Noise (White / Paul-Kellet Pink) + 2nd-Order Digital Biquad Filter
+    //          (LPF / BPF / HPF Audio EQ Cookbook) + Sub-Bass Impact & Doppler Sweeps!
+    // ========================================================================
+    private static final class BiquadState {
+        double x1, x2, y1, y2;
+
+        double step(double x, int mode, double fc, double q, double sr) {
+            if (fc < 28.0) fc = 28.0;
+            if (fc > sr * 0.44) fc = sr * 0.44;
+            if (q < 0.35) q = 0.35;
+            double w0 = 2.0 * Math.PI * fc / sr;
+            double cw = Math.cos(w0);
+            double sw = Math.sin(w0);
+            double alpha = sw / (2.0 * q);
+            double b0, b1, b2;
+            if (mode == 0) { // LPF
+                b0 = (1.0 - cw) * 0.5;
+                b1 = 1.0 - cw;
+                b2 = (1.0 - cw) * 0.5;
+            } else if (mode == 1) { // BPF (constant 0 dB peak gain)
+                b0 = alpha;
+                b1 = 0.0;
+                b2 = -alpha;
+            } else { // HPF
+                b0 = (1.0 + cw) * 0.5;
+                b1 = -(1.0 + cw);
+                b2 = (1.0 + cw) * 0.5;
+            }
+            double a0 = 1.0 + alpha;
+            double a1 = -2.0 * cw;
+            double a2 = 1.0 - alpha;
+            double y = (b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2) / a0;
+            x2 = x1;
+            x1 = x;
+            y2 = y1;
+            y1 = y;
+            return y;
+        }
+    }
+
+    private static double oscSquare(double phase) {
+        return (phase - Math.floor(phase) < 0.5) ? 1.0 : -1.0;
+    }
+
+    private static double oscTriangle(double phase) {
+        double p = phase - Math.floor(phase);
+        return 4.0 * Math.abs(p - 0.5) - 1.0;
+    }
+
+    private static double oscSaw(double phase) {
+        double p = phase - Math.floor(phase);
+        return 2.0 * p - 1.0;
+    }
+
+    private static short[] synthesizeDualLayerSkillPcm(int sfxId, boolean voiceLayered, int sr) {
+        float durSec;
+        switch (sfxId) {
+            case 0:  durSec = 1.55f; break; // thunderbolt (十万伏特)
+            case 1:  durSec = 1.52f; break; // fire_blast  (大字爆炎)
+            case 2:  durSec = 1.56f; break; // hydro_pump  (高压水炮)
+            case 3:  durSec = 1.60f; break; // leaf_storm  (飞叶风暴)
+            case 4:  durSec = 1.88f; break; // draco_meteor(流星群)
+            case 5:  durSec = 1.58f; break; // psychic     (精神强念)
+            default: durSec = 1.38f; break; // classic moves
+        }
+        int n = (int) (sr * durSec);
+        short[] out = new short[n];
+        Random rng = new Random(9001L + sfxId * 977L);
+
+        // Pre-build White & Paul-Kellet 3-pole Pink Noise buffers (AudioBuffer equivalent)
+        double[] whiteBuf = new double[n];
+        double[] pinkBuf  = new double[n];
+        double pk0 = 0.0, pk1 = 0.0, pk2 = 0.0;
+        for (int i = 0; i < n; i++) {
+            double w = rng.nextDouble() * 2.0 - 1.0;
+            whiteBuf[i] = w;
+            pk0 = 0.99765 * pk0 + w * 0.0990460;
+            pk1 = 0.96300 * pk1 + w * 0.2965164;
+            pk2 = 0.57000 * pk2 + w * 1.0526913;
+            pinkBuf[i] = (pk0 + pk1 + pk2 + w * 0.1848) * 0.22;
+        }
+
+        BiquadState bqMain  = new BiquadState();
+        BiquadState bqSpark = new BiquadState();
+        double ph1 = 0.0, ph2 = 0.0, phSub = 0.0;
+        int crackleRem = 0;
+        double gain = voiceLayered ? 13800.0 : 18500.0;
+
+        for (int i = 0; i < n; i++) {
+            double t = (double) i / sr;
+            double dt = 1.0 / sr;
+            double wN = whiteBuf[i];
+            double pN = pinkBuf[i];
+            double layer1 = 0.0;
+            double layer2 = 0.0;
+
+            switch (sfxId) {
+                case 0: { // ⚡ thunderbolt (十万伏特: Square Arpeggio -> High-Pass Snap + BPF Plasma Arc + Sub-Bass)
+                    if (t < 0.35) {
+                        double u = t / 0.35;
+                        double[] notes = {659.25, 880.0, 1318.5, 1760.0};
+                        double f = notes[Math.min(3, (int) (u * 8.0) % 4)] * (1.0 + 0.22 * u);
+                        ph1 += f * dt;
+                        double gate = (((int) (t * 32.0) & 1) == 0) ? 1.0 : 0.35;
+                        layer1 = oscSquare(ph1) * gate * Math.sin(u * Math.PI * 0.95) * 0.52;
+                        layer2 = bqSpark.step(wN, 2, 2600.0 + 1800.0 * u, 1.8, sr) * (0.20 * u);
+                    } else if (t < 1.10) {
+                        double st = t - 0.35;
+                        double u  = st / 0.75;
+                        // Crisp High-Pass initial lightning snap + 30ms arc re-strikes!
+                        double snapEnv = Math.exp(-st * 28.0) + (((i % (int)(sr * 0.030)) < (int)(sr * 0.005)) ? 0.42 : 0.0);
+                        double snap = bqSpark.step(wN, 2, 2800.0, 1.4, sr) * snapEnv;
+                        double arcFc = 780.0 + 1450.0 * (0.5 + 0.5 * Math.sin(st * 38.0));
+                        double plasma = bqMain.step(wN, 1, arcFc, 2.5, sr);
+                        ph1 += 120.0 * dt;
+                        double hum = oscSaw(ph1) * 0.25;
+                        double env = 1.0 - 0.35 * u;
+                        layer2 = (snap * 0.65 + plasma * 0.80 + hum) * env;
+                    } else {
+                        double st = (t - 1.10) / 0.45;
+                        double subF = 92.0 * Math.exp(-st * 3.4) + 24.0;
+                        phSub += subF * dt;
+                        double sub = Math.sin(2.0 * Math.PI * phSub) * Math.exp(-st * 3.6);
+                        double tail = bqSpark.step(wN, 2, 3200.0, 2.0, sr) * (((i % 220) < 18) ? (1.0 - st) * 0.55 : 0.05);
+                        layer2 = sub * 0.92 + tail;
+                    }
+                    break;
+                }
+
+                case 1: { // 🔥 fire_blast (大字爆炎: Triangle 300->900Hz -> BPF Pink Flame Wall -> 95->24Hz Boom + 8ms Crackles)
+                    if (t < 0.35) {
+                        double u = t / 0.35;
+                        double f = 300.0 + 600.0 * (u * u);
+                        ph1 += f * dt;
+                        layer1 = oscTriangle(ph1) * Math.min(1.0, t * 40.0) * 0.62;
+                        layer2 = bqMain.step(pN, 1, 280.0 + 500.0 * u, 1.2, sr) * 0.35 * u;
+                    } else if (t < 0.95) {
+                        double u = (t - 0.35) / 0.60;
+                        double spinMod = 0.68 + 0.32 * Math.sin(2.0 * Math.PI * 10.5 * (t - 0.35));
+                        double fc = 340.0 + 860.0 * u + 180.0 * Math.sin(t * 24.0);
+                        double roar = bqMain.step(pN, 1, fc, 1.35, sr) * 1.65 * spinMod;
+                        ph1 += (180.0 + 90.0 * u) * dt;
+                        layer1 = oscTriangle(ph1) * 0.16;
+                        layer2 = roar;
+                    } else {
+                        double st = (t - 0.95) / 0.57;
+                        // Low-frequency ground detonation 95Hz -> 24Hz!
+                        double subF = 24.0 + 71.0 * Math.exp(-st * 5.2);
+                        phSub += subF * dt;
+                        double subBoom = Math.sin(2.0 * Math.PI * phSub) * Math.exp(-st * 3.2);
+                        double afterburn = bqMain.step(pN, 0, 680.0 * (1.0 - 0.55 * st) + 140.0, 0.9, sr) * (1.0 - st) * 1.3;
+                        // Random 8ms (192 samples @ 24kHz) high-frequency ember crackle spikes!
+                        if (crackleRem <= 0 && rng.nextDouble() < 0.014 * (1.0 - st * 0.6)) {
+                            crackleRem = (int) (0.008 * sr);
+                        }
+                        double crackle = 0.0;
+                        if (crackleRem > 0) {
+                            crackleRem--;
+                            crackle = bqSpark.step(wN, 2, 3900.0, 1.8, sr) * 0.85 * (1.0 - st * 0.5);
+                        }
+                        layer2 = subBoom * 0.95 + afterburn * 0.72 + crackle;
+                    }
+                    break;
+                }
+
+                case 2: { // 🌊 hydro_pump (高压水炮: Retro Bubble Arpeggio -> Surging Twin-Spiral BPF Jet -> Splash Impact)
+                    if (t < 0.30) {
+                        double u = t / 0.30;
+                        double[] notes = {392.0, 523.25, 659.25, 1046.5};
+                        double f = notes[Math.min(3, (int) (u * 7.5) % 4)];
+                        ph1 += f * dt;
+                        layer1 = (0.6 * oscTriangle(ph1) + 0.4 * oscSquare(ph1)) * Math.sin(u * Math.PI) * 0.52;
+                        layer2 = bqMain.step(wN, 1, 900.0 - 500.0 * u, 3.0, sr) * 0.35;
+                    } else if (t < 1.10) {
+                        double u = (t - 0.30) / 0.80;
+                        double spiralSweep = 540.0 + 1320.0 * (0.5 + 0.5 * Math.sin(u * Math.PI * 5.0));
+                        double jet = bqMain.step(wN * 0.65 + pN * 0.55, 1, spiralSweep, 2.1, sr) * 1.55;
+                        double foam = bqSpark.step(wN, 2, 2600.0, 1.2, sr) * 0.32;
+                        phSub += (74.0 + 12.0 * Math.sin(t * 16.0)) * dt;
+                        double hydroSub = Math.sin(2.0 * Math.PI * phSub) * 0.42;
+                        layer2 = (jet + foam + hydroSub) * (1.0 - 0.20 * u);
+                    } else {
+                        double st = (t - 1.10) / 0.46;
+                        double subF = 30.0 + 62.0 * Math.exp(-st * 5.0);
+                        phSub += subF * dt;
+                        double thud = Math.sin(2.0 * Math.PI * phSub) * Math.exp(-st * 3.8);
+                        double splash = bqMain.step(wN, 1, 1650.0 * Math.exp(-st * 2.2) + 320.0, 1.5, sr) * (1.0 - st) * 1.15;
+                        layer2 = thud * 0.85 + splash * 0.85;
+                    }
+                    break;
+                }
+
+                case 3: { // 🍃 leaf_storm (飞叶风暴: Flute Vibrato Up-Sweep -> BPF 400->1600Hz Tornado + HPF Razor Leaf Cuts!)
+                    if (t < 0.35) {
+                        double u = t / 0.35;
+                        double vib = 1.0 + 0.032 * Math.sin(2.0 * Math.PI * 7.5 * t);
+                        double f = (520.0 + 780.0 * smooth01(u)) * vib;
+                        ph1 += f * dt;
+                        layer1 = (0.78 * Math.sin(2.0 * Math.PI * ph1) + 0.22 * Math.sin(4.0 * Math.PI * ph1))
+                                * Math.sin(u * Math.PI * 0.92) * 0.58;
+                        layer2 = bqMain.step(pN, 1, 400.0 + 350.0 * u, 2.2, sr) * 0.40 * u;
+                    } else if (t < 1.15) {
+                        double u = (t - 0.35) / 0.80;
+                        double windFc = 400.0 + 1200.0 * (0.55 * u + 0.45 * (0.5 + 0.5 * Math.sin(u * Math.PI * 3.5)));
+                        double gale = bqMain.step(pN * 0.7 + wN * 0.5, 1, windFc, 2.4, sr) * 1.55;
+                        // Dense High-Pass short razor-leaf slicing pulses ("刷刷" every ~28ms)!
+                        double slicePhase = ((t - 0.35) % 0.028) / 0.028;
+                        double sliceEnv = (slicePhase < 0.42) ? Math.sin((slicePhase / 0.42) * Math.PI) : 0.0;
+                        double razorCut = bqSpark.step(wN, 2, 3400.0 + 900.0 * u, 1.9, sr) * sliceEnv * 0.92;
+                        layer2 = gale + razorCut;
+                    } else {
+                        double st = (t - 1.15) / 0.45;
+                        phSub += (32.0 + 52.0 * Math.exp(-st * 4.5)) * dt;
+                        double gustHit = Math.sin(2.0 * Math.PI * phSub) * Math.exp(-st * 4.0) * 0.75;
+                        double flutter = bqSpark.step(wN, 1, 2200.0 - 900.0 * st, 2.5, sr)
+                                * (0.5 + 0.5 * Math.sin(t * 48.0)) * (1.0 - st) * 0.65;
+                        layer2 = gustHit + flutter;
+                    }
+                    break;
+                }
+
+                case 4: { // ☄️ draco_meteor (流星群: Dramatic Sawtooth Minor Glide -> 8 Doppler Whistles 1200->300Hz + 85->22Hz Booms!)
+                    if (t < 0.45) {
+                        double u = t / 0.45;
+                        // Dramatic minor-key descending Sawtooth glide (392Hz -> 185Hz)!
+                        double f = 392.0 * Math.pow(0.47, u);
+                        ph1 += f * dt;
+                        ph2 += (f * 1.1892) * dt; // Minor third interval!
+                        layer1 = (0.62 * oscSaw(ph1) + 0.38 * oscSaw(ph2)) * Math.sin(u * Math.PI * 0.96) * 0.48;
+                        layer2 = bqMain.step(pN, 0, 320.0 + 420.0 * u, 1.4, sr) * 0.55;
+                    } else {
+                        double sumWhistle = 0.0;
+                        double sumBoom = 0.0;
+                        for (int m = 0; m < 8; m++) {
+                            double spawnT = 0.45 + m * 0.090;
+                            double impT   = spawnT + 0.34;
+                            if (t >= spawnT && t < impT) {
+                                double mu = (t - spawnT) / 0.34;
+                                // Doppler falling whistle 1200Hz -> 300Hz!
+                                double wf = 1200.0 - 900.0 * (mu * mu);
+                                sumWhistle += Math.sin(2.0 * Math.PI * (wf * (t - spawnT) * 0.65 + m * 1.1))
+                                        * Math.sin(mu * Math.PI) * 0.24;
+                            }
+                            if (t >= impT && t < impT + 0.38) {
+                                double bt = (t - impT) / 0.38;
+                                // Staggered ultra-low sub-bass explosion 85Hz -> 22Hz!
+                                double bf = 22.0 + 63.0 * Math.exp(-bt * 6.0);
+                                sumBoom += Math.sin(2.0 * Math.PI * bf * (t - impT) * 1.4) * Math.exp(-bt * 4.2) * 0.58;
+                            }
+                        }
+                        double rumble = bqMain.step(pN, 0, 440.0, 1.1, sr) * (1.0 - smooth01((t - 1.35) / 0.53)) * 0.85;
+                        layer1 = sumWhistle;
+                        layer2 = sumBoom + rumble;
+                    }
+                    break;
+                }
+
+                case 5: { // 🔮 psychic (精神强念: Sci-Fi Theremin Vibrato -> Binaural Phase Beat -> Vacuum Implode + Heavy Slam!)
+                    if (t < 0.35) {
+                        double u = t / 0.35;
+                        double vib = 38.0 * Math.sin(2.0 * Math.PI * 8.5 * t);
+                        double f = 920.0 + 540.0 * u + vib;
+                        ph1 += f * dt;
+                        layer1 = (0.75 * Math.sin(2.0 * Math.PI * ph1) + 0.25 * oscTriangle(ph1 * 0.5))
+                                * Math.sin(u * Math.PI * 0.95) * 0.58;
+                    } else if (t < 1.15) {
+                        double u = (t - 0.35) / 0.80;
+                        // Binaural phase-beating telekinetic levitation hum + resonant BPF holo-ring sweep!
+                        double fA = 432.0 + 24.0 * Math.sin(t * 7.0);
+                        double fB = fA + 8.5; // 8.5Hz phase beat!
+                        ph1 += fA * dt;
+                        ph2 += fB * dt;
+                        layer1 = (Math.sin(2.0 * Math.PI * ph1) + Math.sin(2.0 * Math.PI * ph2)) * 0.28;
+                        double ringFc = 680.0 + 1180.0 * (0.5 + 0.5 * Math.sin(u * Math.PI * 4.0));
+                        layer2 = bqMain.step(wN, 1, ringFc, 4.0, sr) * 0.95;
+                    } else if (t < 1.28) {
+                        // Rapid inward vacuum implosion reverse-sweep!
+                        double iu = (t - 1.15) / 0.13;
+                        double f = 280.0 + 1480.0 * (iu * iu);
+                        ph1 += f * dt;
+                        layer1 = oscSaw(ph1) * iu * 0.55;
+                        layer2 = bqMain.step(wN, 1, f, 3.2, sr) * iu * 1.1;
+                    } else {
+                        // Heavy telekinetic ground slam!
+                        double st = (t - 1.28) / 0.30;
+                        double subF = 22.0 + 74.0 * Math.exp(-st * 5.8);
+                        phSub += subF * dt;
+                        double slam = Math.sin(2.0 * Math.PI * phSub) * Math.exp(-st * 3.8);
+                        double shock = bqMain.step(pN, 0, 520.0 * (1.0 - st) + 90.0, 1.2, sr) * (1.0 - st);
+                        layer2 = slam * 0.98 + shock * 0.70;
+                    }
+                    break;
+                }
+
+                case 6: { // ❄️ ice_beam (冰冻光束: Crystalline Chime Arpeggio + HPF Frost Shatter)
+                    double u = t / durSec;
+                    if (t < 0.32) {
+                        double[] chime = {1046.5, 1318.5, 1567.98, 2093.0};
+                        ph1 += chime[(int) (t * 22.0) % 4] * dt;
+                        layer1 = Math.sin(2.0 * Math.PI * ph1) * 0.55;
+                    } else {
+                        ph1 += (1480.0 + 220.0 * Math.sin(t * 35.0)) * dt;
+                        layer1 = Math.sin(2.0 * Math.PI * ph1) * (1.0 - u) * 0.32;
+                        layer2 = bqSpark.step(wN, 2, 2900.0, 2.2, sr) * (1.0 - u) * 0.95;
+                    }
+                    break;
+                }
+
+                case 7: { // 🧪 sludge_bomb (污泥炸弹: Bubbling Acid Glugs + Viscous BPF Splash)
+                    double u = t / durSec;
+                    double glugF = 160.0 + 190.0 * Math.abs(Math.sin(t * 19.0));
+                    ph1 += glugF * dt;
+                    layer1 = oscTriangle(ph1) * (1.0 - u * 0.7) * 0.45;
+                    layer2 = bqMain.step(pN, 1, 380.0 + 520.0 * Math.sin(t * 14.0) * Math.sin(t * 14.0), 2.6, sr) * (1.0 - u * 0.6) * 1.3;
+                    break;
+                }
+
+                case 9: { // 🔥 flamethrower (喷射火焰)
+                    double u = t / durSec;
+                    if (t < 0.28) {
+                        ph1 += (260.0 + 480.0 * (t / 0.28)) * dt;
+                        layer1 = oscTriangle(ph1) * 0.50;
+                    } else {
+                        layer2 = bqMain.step(pN, 1, 460.0 + 520.0 * Math.sin(u * Math.PI), 1.3, sr) * (1.0 - u * 0.5) * 1.55;
+                    }
+                    break;
+                }
+
+                case 10: { // 💥 volt_tackle (伏特攻击)
+                    double u = t / durSec;
+                    ph1 += (480.0 + 920.0 * Math.abs(Math.sin(t * 18.0))) * dt;
+                    layer1 = oscSquare(ph1) * (1.0 - u * 0.5) * 0.38;
+                    double rush = bqMain.step(wN, 1, 1100.0 + 900.0 * u, 2.0, sr) * 0.85;
+                    double hit = (t >= 0.72) ? Math.sin(2.0 * Math.PI * (26.0 + 70.0 * Math.exp(-(t - 0.72) * 6.0)) * (t - 0.72)) * Math.exp(-(t - 0.72) * 3.8) : 0.0;
+                    layer2 = rush * (1.0 - u * 0.4) + hit * 0.95;
+                    break;
+                }
+
+                default: { // 💨🗡️🐉 physical_impact (电光一闪 / 铁尾 / 龙之爪)
+                    if (t < 0.68) {
+                        double u = t / 0.68;
+                        ph1 += (420.0 + 760.0 * u) * dt;
+                        layer1 = oscTriangle(ph1) * Math.sin(u * Math.PI) * 0.45;
+                        layer2 = bqMain.step(wN, 1, 900.0 + 1200.0 * u, 2.2, sr) * Math.sin(u * Math.PI) * 0.75;
+                    } else {
+                        double st = (t - 0.68) / (durSec - 0.68);
+                        phSub += (28.0 + 86.0 * Math.exp(-st * 6.5)) * dt;
+                        double punch = Math.sin(2.0 * Math.PI * phSub) * Math.exp(-st * 4.2);
+                        double slash = bqSpark.step(wN, 2, 2200.0 * Math.exp(-st * 2.5) + 400.0, 1.6, sr) * Math.exp(-st * 4.0);
+                        layer2 = punch * 0.95 + slash * 0.80;
+                    }
+                    break;
+                }
+            }
+
+            // Soft-clipping console limiter so HDR transient peaks punch hard without harsh digital clipping!
+            double mix = (layer1 + layer2);
+            double shaped = Math.tanh(mix * 1.18);
+            int iv = (int) Math.round(shaped * gain);
+            if (iv > 32767) iv = 32767;
+            else if (iv < -32767) iv = -32767;
+            out[i] = (short) iv;
+        }
+        return out;
+    }
+
+    private static double smooth01(double x) {
+        if (x <= 0.0) return 0.0;
+        if (x >= 1.0) return 1.0;
+        return x * x * (3.0 - 2.0 * x);
+    }
+
+    private static synchronized short[] ensureDualLayerSkillPcmCached(int sfxId, boolean voiceLayered) {
+        final int sampleRate = 24000;
+        int cacheKey = ((voiceLayered ? 1 : 0) << 16) | (10 << 8) | (sfxId & 0x1F);
+        short[] pcm = sSynthPcmCache.get(cacheKey);
+        if (pcm == null) {
+            pcm = synthesizeDualLayerSkillPcm(sfxId & 0x1F, voiceLayered, sampleRate);
+            if (sSynthPcmCache.size() < 96) {
+                sSynthPcmCache.put(cacheKey, pcm);
+            }
+        }
+        return pcm;
     }
 
     private static void playCachedSynthSfxOnWorker(int type, int arg, boolean voiceLayered) {
         try {
             final int sampleRate = 24000;
-            int normArg = (type == 7) ? (arg & 7) : ((type == 9) ? (arg & 7) : (arg % 8));
-            int cacheKey = ((voiceLayered ? 1 : 0) << 16) | ((type & 0xFF) << 8) | (normArg & 0xFF);
-            short[] pcm = sSynthPcmCache.get(cacheKey);
-            if (pcm == null) {
-                final float durationSec = (type == 9)
-                        ? ((normArg == 0) ? 0.78f : (normArg == 1 ? 0.86f : (normArg == 3 ? 0.60f : 0.44f)))
-                        : ((type == 6) ? 0.52f : (type == 2 ? 0.34f : 0.24f));
-                final int numSamples = (int) (sampleRate * durationSec);
-                pcm = new short[numSamples];
-                Random rng = new Random(normArg * 131L + type * 17L);
+            short[] pcm;
+            if (type == 10) {
+                pcm = ensureDualLayerSkillPcmCached(arg & 0x1F, voiceLayered);
+            } else {
+                int normArg = (type == 7) ? (arg & 7) : ((type == 9) ? (arg & 7) : (arg % 8));
+                int cacheKey = ((voiceLayered ? 1 : 0) << 16) | ((type & 0xFF) << 8) | (normArg & 0xFF);
+                pcm = sSynthPcmCache.get(cacheKey);
+                if (pcm == null) {
+                    final float durationSec = (type == 9)
+                            ? ((normArg == 0) ? 0.78f : (normArg == 1 ? 0.86f : (normArg == 3 ? 0.60f : 0.44f)))
+                            : ((type == 6) ? 0.52f : (type == 2 ? 0.34f : 0.24f));
+                    final int numSamples = (int) (sampleRate * durationSec);
+                    pcm = new short[numSamples];
+                    Random rng = new Random(normArg * 131L + type * 17L);
 
-                final double masterGain = (voiceLayered && (type == 3 || type == 6)) ? 6800.0
-                        : ((type == 9) ? 16800.0 : 13200.0);
+                    final double masterGain = (voiceLayered && (type == 3 || type == 6)) ? 6800.0
+                            : ((type == 9) ? 16800.0 : 13200.0);
 
-                double fireLp = 0.0;
-                for (int i = 0; i < numSamples; i++) {
-                    double t = (double) i / sampleRate;
-                    double sample;
+                    double fireLp = 0.0;
+                    for (int i = 0; i < numSamples; i++) {
+                        double t = (double) i / sampleRate;
+                        double sample;
 
-                    if (type == 9) {
-                        double u = t / durationSec;
-                        if (normArg == 0) {
-                            double f = (u < 0.28) ? (130.0 + 95.0 * (u / 0.28)) : (225.0 - 125.0 * ((u - 0.28) / 0.72));
-                            double growl = 1.0 + 0.38 * Math.sin(2.0 * Math.PI * 34.0 * t);
-                            double saw = (2.0 * ((f * t) - Math.floor(0.5 + f * t)));
-                            double sub = Math.sin(2.0 * Math.PI * (f * 0.5) * t);
-                            double breath = (rng.nextDouble() * 2.0 - 1.0) * 0.35;
-                            double env = Math.sin(Math.min(1.0, u) * Math.PI) * Math.min(1.0, t * 45.0);
-                            sample = (0.50 * saw * growl + 0.32 * sub + 0.18 * breath) * env;
-                        } else if (normArg == 1) {
-                            double rawN = rng.nextDouble() * 2.0 - 1.0;
-                            fireLp = fireLp * 0.86 + rawN * 0.14;
-                            double whoosh = Math.sin(2.0 * Math.PI * (110.0 + 55.0 * Math.sin(t * 9.0)) * t);
-                            double crackle = ((i % 170) < 12) ? (rawN * 0.55) : 0.0;
-                            double env = Math.sin(Math.min(1.0, u) * Math.PI) * Math.min(1.0, t * 30.0);
-                            sample = (0.62 * fireLp * 2.4 + 0.22 * whoosh + 0.16 * crackle) * env;
-                        } else if (normArg == 2 || normArg == 4) {
-                            double sweep = 640.0 * Math.exp(-t * 9.5) + 68.0;
-                            double punch = Math.sin(2.0 * Math.PI * sweep * t);
-                            double crunch = (rng.nextDouble() * 2.0 - 1.0) * Math.exp(-t * 11.0);
-                            double env = Math.exp(-u * 3.4) * Math.min(1.0, t * 180.0);
-                            sample = (0.65 * punch + 0.35 * crunch) * env;
+                        if (type == 9) {
+                            double u = t / durationSec;
+                            if (normArg == 0) {
+                                double f = (u < 0.28) ? (130.0 + 95.0 * (u / 0.28)) : (225.0 - 125.0 * ((u - 0.28) / 0.72));
+                                double growl = 1.0 + 0.38 * Math.sin(2.0 * Math.PI * 34.0 * t);
+                                double saw = (2.0 * ((f * t) - Math.floor(0.5 + f * t)));
+                                double sub = Math.sin(2.0 * Math.PI * (f * 0.5) * t);
+                                double breath = (rng.nextDouble() * 2.0 - 1.0) * 0.35;
+                                double env = Math.sin(Math.min(1.0, u) * Math.PI) * Math.min(1.0, t * 45.0);
+                                sample = (0.50 * saw * growl + 0.32 * sub + 0.18 * breath) * env;
+                            } else if (normArg == 1) {
+                                double rawN = rng.nextDouble() * 2.0 - 1.0;
+                                fireLp = fireLp * 0.86 + rawN * 0.14;
+                                double whoosh = Math.sin(2.0 * Math.PI * (110.0 + 55.0 * Math.sin(t * 9.0)) * t);
+                                double crackle = ((i % 170) < 12) ? (rawN * 0.55) : 0.0;
+                                double env = Math.sin(Math.min(1.0, u) * Math.PI) * Math.min(1.0, t * 30.0);
+                                sample = (0.62 * fireLp * 2.4 + 0.22 * whoosh + 0.16 * crackle) * env;
+                            } else if (normArg == 2 || normArg == 4) {
+                                double sweep = 640.0 * Math.exp(-t * 9.5) + 68.0;
+                                double punch = Math.sin(2.0 * Math.PI * sweep * t);
+                                double crunch = (rng.nextDouble() * 2.0 - 1.0) * Math.exp(-t * 11.0);
+                                double env = Math.exp(-u * 3.4) * Math.min(1.0, t * 180.0);
+                                sample = (0.65 * punch + 0.35 * crunch) * env;
+                            } else {
+                                double rawN = rng.nextDouble() * 2.0 - 1.0;
+                                fireLp = fireLp * 0.72 + rawN * 0.28;
+                                double blade = Math.sin(2.0 * Math.PI * (780.0 + 340.0 * Math.sin(t * 22.0)) * t);
+                                double pulse = 0.55 + 0.45 * Math.sin(2.0 * Math.PI * 5.0 * t);
+                                double env = Math.sin(Math.min(1.0, u) * Math.PI);
+                                sample = (0.58 * fireLp * 1.8 + 0.42 * blade) * pulse * env;
+                            }
+                        } else if (type == 3 || type == 6) {
+                            double u = t / durationSec;
+                            double sweep = (type == 6) ? (420.0 + 960.0 * (1.0 - u * 0.55)) : (880.0 + 520.0 * Math.sin(t * 95.0));
+                            double buzz = Math.sin(2.0 * Math.PI * sweep * t)
+                                    + 0.55 * Math.sin(2.0 * Math.PI * (sweep * 1.98) * t);
+                            double spark = (rng.nextDouble() * 2.0 - 1.0) * ((i % 90 < 28) ? 0.65 : 0.12);
+                            double env = Math.exp(-u * (type == 6 ? 2.5 : 5.5)) * Math.min(1.0, t * 140.0);
+                            sample = (0.55 * buzz + 0.45 * spark) * env;
+                        } else if (type == 7) {
+                            double f = 523.25 + (normArg % 8) * 55.0;
+                            double env = Math.exp(-t * 12.0) * Math.min(1.0, t * 150.0);
+                            sample = env * (0.65 * Math.sin(2.0 * Math.PI * f * t)
+                                    + 0.35 * Math.sin(2.0 * Math.PI * f * 1.5 * t));
                         } else {
-                            double rawN = rng.nextDouble() * 2.0 - 1.0;
-                            fireLp = fireLp * 0.72 + rawN * 0.28;
-                            double blade = Math.sin(2.0 * Math.PI * (780.0 + 340.0 * Math.sin(t * 22.0)) * t);
-                            double pulse = 0.55 + 0.45 * Math.sin(2.0 * Math.PI * 5.0 * t);
+                            double u = t / durationSec;
+                            double f = 620.0 + 440.0 * Math.sin(u * Math.PI * 1.2) + ((normArg % 5) * 45.0);
                             double env = Math.sin(Math.min(1.0, u) * Math.PI);
-                            sample = (0.58 * fireLp * 1.8 + 0.42 * blade) * pulse * env;
+                            sample = env * (0.58 * Math.sin(2.0 * Math.PI * f * t)
+                                    + 0.30 * Math.sin(2.0 * Math.PI * f * 1.50 * t)
+                                    + 0.12 * Math.sin(2.0 * Math.PI * f * 2.02 * t));
                         }
-                    } else if (type == 3 || type == 6) {
-                        double u = t / durationSec;
-                        double sweep = (type == 6) ? (420.0 + 960.0 * (1.0 - u * 0.55)) : (880.0 + 520.0 * Math.sin(t * 95.0));
-                        double buzz = Math.sin(2.0 * Math.PI * sweep * t)
-                                + 0.55 * Math.sin(2.0 * Math.PI * (sweep * 1.98) * t);
-                        double spark = (rng.nextDouble() * 2.0 - 1.0) * ((i % 90 < 28) ? 0.65 : 0.12);
-                        double env = Math.exp(-u * (type == 6 ? 2.5 : 5.5)) * Math.min(1.0, t * 140.0);
-                        sample = (0.55 * buzz + 0.45 * spark) * env;
-                    } else if (type == 7) {
-                        double f = 523.25 + (normArg % 8) * 55.0;
-                        double env = Math.exp(-t * 12.0) * Math.min(1.0, t * 150.0);
-                        sample = env * (0.65 * Math.sin(2.0 * Math.PI * f * t)
-                                + 0.35 * Math.sin(2.0 * Math.PI * f * 1.5 * t));
-                    } else {
-                        double u = t / durationSec;
-                        double f = 620.0 + 440.0 * Math.sin(u * Math.PI * 1.2) + ((normArg % 5) * 45.0);
-                        double env = Math.sin(Math.min(1.0, u) * Math.PI);
-                        sample = env * (0.58 * Math.sin(2.0 * Math.PI * f * t)
-                                + 0.30 * Math.sin(2.0 * Math.PI * f * 1.50 * t)
-                                + 0.12 * Math.sin(2.0 * Math.PI * f * 2.02 * t));
-                    }
 
-                    int iv = (int) Math.round(sample * masterGain);
-                    if (iv > 32767) iv = 32767;
-                    else if (iv < -32767) iv = -32767;
-                    pcm[i] = (short) iv;
-                }
-                if (sSynthPcmCache.size() < 48) {
-                    sSynthPcmCache.put(cacheKey, pcm);
+                        int iv = (int) Math.round(sample * masterGain);
+                        if (iv > 32767) iv = 32767;
+                        else if (iv < -32767) iv = -32767;
+                        pcm[i] = (short) iv;
+                    }
+                    if (sSynthPcmCache.size() < 96) {
+                        sSynthPcmCache.put(cacheKey, pcm);
+                    }
                 }
             }
 
@@ -1331,10 +2143,7 @@ public final class PikaNative {
             }
 
             if (sGameAudioAttrs == null) {
-                sGameAudioAttrs = new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_GAME)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .build();
+                sGameAudioAttrs = XrealAudioRouter.newGameAudioAttributes(AudioAttributes.CONTENT_TYPE_SONIFICATION);
             }
             if (sSynthAudioFormat == null) {
                 sSynthAudioFormat = new AudioFormat.Builder()
@@ -1350,6 +2159,7 @@ public final class PikaNative {
                     .setBufferSizeInBytes(pcm.length * 2)
                     .setTransferMode(AudioTrack.MODE_STATIC)
                     .build();
+            XrealAudioRouter.bindAudioTrack(sAudioAppCtx, track);
             track.write(pcm, 0, pcm.length);
             track.play();
             sActiveSynthTracks.addLast(track);

@@ -1,11 +1,34 @@
+# Local 3D reference archives & internal notes (excluded from GitHub)
+/宝可梦模型参考/
+/web_online/
+/backups/
+/GitHub发布包/
+/成功经验.txt
+/夜间打磨报告.md
+
+# Compiled APKs & ZIP archives (published via GitHub Releases)
+/*.apk
+/*.zip
+/dist/
+
 # Generated build outputs (regenerated automatically by build_apk.ps1)
-*.apk
-dist/
-backups/
 __pycache__/
 *.pyc
 android/app/src/main/jniLibs/arm64-v8a/libpikachu_mr.so
 android/app/src/main/assets/models/*.pkmr
+!android/app/src/main/assets/models/btl_*.pkmr
 android/app/src/main/assets/textures/*.png
+!android/app/src/main/assets/textures/btl_*.png
 android/app/src/main/assets/voices/*.wav
 raw_nonhumanoid/electro_spirit_unrigged.obj
+
+# Android / IDE caches
+/.gradle/
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
+*.iml
+.idea/
+.DS_Store
+Thumbs.db

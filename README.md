@@ -1,129 +1,122 @@
-# ⚡ 皮卡丘 AR 空间伙伴 XR（v2.0 真实空间环境交互 + 掌心托举 + 48 骨骼 24 动作版）
+# ⚡ XREAL Pikachu Spatial Partner XR · 皮卡丘 AR 空间伙伴 XR
 
-> **独立包名**：`com.xreal.pikachuxr`（与手机内原有的太阳系游戏 100% 独立共存，绝不覆盖冲突）  
-> **硬件与架构**：Android 旗舰手机 + XREAL 眼镜 · 原生 C++17 (OpenGL ES 3.0 硬件蒙皮) + NRSDK 6DoF & 裸手追踪 & 水平环境平面识别（3840×1080 @ 72Hz SBS 纯黑光学透视）
+**Native 6DoF & Bare-Hand Tracking 3D Spatial Pet & Pokémon AR Battle for XREAL Beam Pro & Full XREAL (Nreal) AR Glasses Series (+ Spacedesk Universal 6DoF Base APK for Android Phones)**  
+**专为 XREAL Beam Pro 与全系 XREAL (Nreal) AR 眼镜打造的原生 6DoF + 裸手全手势 3D 皮卡丘空间伙伴与宝可梦 AR 对战应用（附普通安卓手机免 Root 通用 6DoF 空间底座 · 内置简/繁/英/日/法/韩 6 国语言）**
 
----
-
-## 一、v2.0 真实空间环境伙伴升级亮点
-
-1. **红脸颊色彩永久纯正锁定**：
-   - 修复了所有表情（含“弯眼大笑”、“摸头撒娇”等）下电气囊贴图行偏移与边缘光染色问题，保证皮卡丘两边标志性的红色电气囊在任何角度、任何表情下**始终保持纯正鲜红**，绝不变黄或变橙。
-
-2. **双模式一键无缝切换 + 零人工光圈真实落地感（`🏠 真实空间宠物模式` ⇄ `🎯 眼前动作测试台`）**：
-   - **彻底移除脚下黄色光圈**：移除了皮卡丘脚底的人工光环与地面常驻高亮垫，皮卡丘的脚掌直接自然贴合在你的真实地板、桌面、椅面和手掌心上，真实感大幅提升。
-   - **完整语句与从容生活节奏**：精确匹配全部 19 条语音毫秒时长保护（绝不半截打断说话），日常自主动作之间穿插 `7~11 秒` 平和呼吸对视留白，待机环境音拉长至每 `26~40 秒` 轻唤一次，安静陪伴不吵闹。
-   - **开场 3D 精灵球抛物线落地召唤**：戴上眼镜锁定 6DoF 后，自动从眼前抛出 3D 红白精灵球，顺重力抛物线落向真实地面弹跳两次后白光化形召唤皮卡丘！顺着精灵球下落轨迹自然低头即可看到地面上的等身皮卡丘。
-   - 随时可通过手机端 **`[🏠 空间宠物中 / 🎯 眼前测试台]`** 或眼镜顶部空间面板 **`[🏠空间/🎯眼前]`** 一键切回眼前 62cm 动作测试台。
-
-3. **识别周围桌、椅、床并自动跳来跳去（三重混合台面感知）**：
-   - **NRSDK SLAM 水平面实时扫描**：自动识别周围地面、椅子/床铺（`+0.25m~0.58m`）与书桌/茶几（`+0.58m~1.15m`）。
-   - **手掌平拍真实家具表面（100% 可靠兜底）**：将手掌摊平**掌心朝下**贴在真实的桌子、椅子或床面上停顿 **0.5 秒**，即浮现青金色全息扫描环并永久锁定该真实家具台面，皮卡丘立即蓄力起跳跃上该台面！
-   - **一键布置测试桌椅床**：手机端点击 **`[🛋️ 建桌椅台]`** 或 **`[🦘 跳换桌椅]`**，也可在周围生成测试椅面、桌面与床铺供随时体验跨台抛物线跳跃。
-   - 在台面上，皮卡丘会自主交替使用 **四足小跑 (`16`)** 与 **双足萌步 (`17`)** 巡游、驻足仰头与你对视，并在地面、椅子、床与书桌之间自动沿 3D 抛物线屈膝起跳穿梭！
-
-4. **跳到你的手上，并拥有 10 种掌上自主日常小动作（`🤲 掌心托举兜风 + 灵动掌上生活`）**：
-   - **手势召唤**：伸出一只手**摊平掌心朝上**悬停 **0.4 秒**（或点击手机/眼镜上的 **`[🤲 唤上掌心]`**），掌心亮起金色召唤光环，皮卡丘立即从地面或桌面上沿 3D 抛物线**实时追踪你的手掌位置跃入掌心**，并在空中平滑缩小为约 12cm 的掌中萌宠！
-   - **10 种自主掌心/待机微行为无缝轮换**（落地招手 1.5 秒后自动开启，在桌面/地面待机时同样生效）：
-     1. **深情看着你**：6DoF 实时对视你的眼睛，歪头眨眼甜笑、摇尾巴；
-     2. **掌心走动探头**：沿着你的真实手掌平面迈小碎步走到指尖边缘，翘起尾巴平衡、低头往你的手掌下方好奇张望；
-     3. **打哈欠点头蜷眠**：伸双臂打大哈欠 -> 坐下连点两次头瞌睡 -> 蜷在暖暖的手心里熟睡冒 `Zzz` 气泡（轻轻晃手还会激灵惊醒！）；
-     4. **丰富小表情秀**：随机展现捧脸甜笑、鼓腮抱臂赌气“哼”后破功笑、双爪捂嘴害羞偷看、瞪眼惊喜立耳 4 种小表情；
-     5. **警觉看周围**：踮脚左顾右盼观察房间四周与天花板，两只长耳朵像雷达一样独立转动听声；
-     6. **指引你看前方**：在手心（或地面）**180° 转过身面向你的正前方**，右爪笔直指向前方并频频扭头回看你的眼睛催促你看前面！
-     7. **好奇嗅手心 / 歪头杀**：低头顺着你的掌纹嗅闻并用小爪轻拍试探，或做出经典 28° 歪头杀；
-     8. **整理身体 · 洗脸顺长耳**：乖巧坐下用两只小黄爪画圈洗脸，再把一侧长耳朵拉下来从根部顺毛到黑耳尖，松爪瞬间触发 3D 弹簧物理 Q 弹回弹！
-     9. **整理身体 · 理闪电尾抖毛**：转身把闪电尾抱到身前顺毛 -> 拍拍圆肚皮 -> 从头到尾波浪式蓬松抖毛；
-     10. **盘坐晃小短腿**：一屁股坐在你的手心里，两只小脚丫伸在前面一上一下交替晃动哼歌。
-   - **自然跳回**：将手掌**翻转朝下**或向下轻抖（或再点一次 `[🤲 唤上掌心]`），皮卡丘便会轻巧跃回下方的桌面或地面并恢复等身大小。
+[![Download Pikachu XR APK](https://img.shields.io/badge/📥_Download_Game_APK-XREAL_Pikachu_XR_(21.5MB)-FFD600?style=for-the-badge&logoColor=black)](https://github.com/Kingin789/XREAL-BeamPro-Pikachu-XR/releases/latest/download/XREAL-PikachuPartner-XR.apk)
+[![Download Spacedesk 6DoF Base](https://img.shields.io/badge/🕶️_Phone_6DoF_Base-Spacedesk_Air2Ultra_6DoF_+_Log_(282MB)-00D4FF?style=for-the-badge)](https://github.com/Kingin789/XREAL-BeamPro-Pikachu-XR/releases/latest/download/XREAL-Spacedesk-6DoF-Base-with-Log.apk)
+[![XREAL Glasses](https://img.shields.io/badge/XREAL-Beam_Pro_%7C_Air_2_Ultra_%7C_One_(X1)_%7C_Air_Series-7B61FF?style=for-the-badge)](https://github.com/Kingin789/XREAL-BeamPro-Pikachu-XR/releases/latest)
+[![Feedback Email](https://img.shields.io/badge/📧_Bug_Report_%26_Suggestions-weiwenlin91%40gmail.com-FF5E7E?style=for-the-badge)](mailto:weiwenlin91@gmail.com)
 
 ---
 
-## 二、关于“皮卡丘或非人形生物自动生成骨骼与动作”的实现方案
+## 📥 Direct Standalone APK Download · 安装包一键直链下载（免编译 · 按设备对号入座）
 
-本工程完整实现了两条自动化管线（见 `tools/auto_rig_and_export.py` 与 `pikachu_mr.cpp`）：
+Every `.apk` is standalone, 16KB page-aligned (Android 14 / 15 / 16 ready), and v1+v2+v3 signed — click directly on your Beam Pro or Android phone browser to download & install:  
+所有安装包均已内置完整 C++17 骨骼物理引擎、19 组原版级语音、5 大宝可梦对战模型与 Android 14/15/16 `16KB` 页对齐签名，手机或 Beam Pro 浏览器点击即可直接下载安装：
 
-1. **已有骨架、无动作模型（如本次提供的皮卡丘 `.glb`）**：
-   - 自动解析 `PikachuM.glb`（雄性闪电尾）与 `PikachuF.glb`（雌性爱心尾）的 **48 根骨骼**、蒙皮权重与 **4 张原版面部/脸颊 UV 表情图集**。
-   - 自动提取每根骨骼的世界静止旋转基 $R_{w0}$，通过正交相似变换 $R_{\text{local\_delta}} = R_{w0}^T R_{\text{char\_delta}} R_{w0}$ 消除不同建模软件的骨骼轴向/镜像翻转差异，一键驱动 **24 套全身骨骼动画 + 耳尾 3D 弹簧物理 + 6DoF 仰视/手指 IK 追随**。
+- ⚡ **[Game APK / 游戏本体：`XREAL-PikachuPartner-XR.apk` (`21.5 MB`)](https://github.com/Kingin789/XREAL-BeamPro-Pikachu-XR/releases/latest/download/XREAL-PikachuPartner-XR.apk)**  
+  *(Standalone Game Installer — **XREAL Beam Pro** & **XREAL One (X1)** users ONLY need this single APK!)*
+- 🕶️ **[Phone 6DoF Base (Recommended) / 普通手机通用底座（主推·带重连记忆与报错日志）：`XREAL-Spacedesk-6DoF-Base-with-Log.apk` (`281.7 MB`)](https://github.com/Kingin789/XREAL-BeamPro-Pikachu-XR/releases/latest/download/XREAL-Spacedesk-6DoF-Base-with-Log.apk)**  
+  *(Modified **SpaceDesk Next (`F3g178-Air2Ultra6DoF`)** for non-Beam-Pro Android 10–16 phones, **No Root required**: unlocks XREAL Air 2 Ultra 200Hz 6DoF + 23-Joint Bare-Hand Tracking, 120Hz AR Multi-Window Desktop, auto-restore last app window on reconnect, & 1-tap `📋 Copy Error Log`!)*
+- 🌌 **[Optional Alt Base / 可选第二底座（我的眼镜·Vision空间站）：`XREAL-MyGlasses-Universal-6DoF-Base.apk` (`233.7 MB`)](https://github.com/Kingin789/XREAL-BeamPro-Pikachu-XR/releases/latest/download/XREAL-MyGlasses-Universal-6DoF-Base.apk)**  
+  *(Alternative lightweight 6DoF & Bare-Hand runtime `com.universal.xrbase` with 3840×1080 3D SBS game video recording & `📋 Copy Log`)*
+- 📦 **[View All Releases / 查看全部发行版 (`v3.0`)](https://github.com/Kingin789/XREAL-BeamPro-Pikachu-XR/releases/latest)**
 
-2. **零骨骼静态网格的非人形生物（任意四足兽、幻灵兽、飞龙、史莱姆 `.obj`）**：
-   - `auto_rig_static_mesh_to_pkmr()` 自动完成地面与对称面对齐、形态学极值分支搜索（躯干、头部、双角/长耳、侧翼/前肢、后肢、多节长尾）、自动生成 **37 根层级骨骼**，并通过点到骨段距离热核 + 3 轮网格拓扑拉普拉斯平滑自动计算 4 骨骼蒙皮权重。
-   - 游戏内置了由 **0 骨骼纯静态网格** `raw_nonhumanoid/electro_spirit_unrigged.obj` 全自动绑骨生成的 **【🐉 非人形绑骨兽（星电幻灵兽）】**，同样支持地面/桌椅跑跳与跳上手掌心！
+### 🧭 Setup Guide by Device · 不同主机与眼镜安装指南
 
----
-
-## 三、真手穿过皮卡丘 · 防抽搐自然稳态触摸 + 亲手喂食 + 丢球捡回系统
-
-- **彻底根除触摸抽搐（防抖稳态会话锁 + 实时 6DoF 追随）**：
-  - **静止参考系碰撞分区 (`stable_*`)**：所有触摸部位坐标均基于角色世界根变换矩阵计算，不再随骨骼仰头/前倾而反向抖动，从根源消除“托下巴仰头→手指落入胸口变推手→骨骼回弹又变摸头/挠痒”的正反馈抽搐。
-  - **互斥承诺会话锁 (`TouchSessionKind`, ~2.5s) + 1.5x 迟滞保持 + 实时 6DoF IK 追随**：一旦进入抚摸或手指挑逗，锁定当前互动类型不乱跳；但在该互动内部，皮卡丘的视线、脑袋和肉垫仍**全程 6DoF 实时跟随你移动的手指**（绝非死板播完固定动画），手真正离开后经 `0.34s` 缓冲余韵平滑收尾。
-  - **抚摸与挑逗最高优先**：日常伸手默认触发**温柔抚摸**与**猫爪拍指/嗅指挑逗**；“比力气推手”仅在你用单指明确抵住胸口持续轻推满 `0.38 秒` 时才会触发。
-
-| 触摸 / 手势 / 互动道具 | 实时物理、随机微动作与语音反应 |
-| :--- | :--- |
-| **☝️ 伸指 2 秒 → 绕一圈 (`指挥后空翻 Backflip`)** | 伸出单根食指稳停 **2.0 秒**（指尖浮现金色自动对焦蓄力光环，皮卡丘立即竖起双耳专注锁定你的指尖预备蹲姿）→ 随后用手指在空中**绕一圈**（任意方向、竖直或水平皆可，伴随金色星尘轨迹），皮卡丘立即腾空完成干净利落的 **360° 后空翻** 并得意摇尾亮相！ |
-| **🐶 训犬口令手势组（`握手/换手` · `坐下` · `趴下/打滚` · `过来`）** | ① **🤲 握手 / 换手**：在皮卡丘胸前低位平伸手心朝上，皮卡丘乖巧坐下并抬起左爪或右爪搭进你掌心轻拍（左右换边伸手即自动换另一只爪！）；② **✊ 握拳稳停 0.6s（坐下）**：端正收腿坐好竖耳等待指令；③ **🖐⬇️ 掌心朝下轻压（趴下 → 再压一次=打滚）**：第一次压手顺从贴地趴卧，坐/趴状态下再压手一次立即原地 **360° 翻身打滚**；④ **👋⬅️ 向内招手（过来）**：远处向自己招手，皮卡丘四足飞奔跑到你面前乖巧坐好！ |
-| **⚔️ 3D 宝可梦回合制对战 (`VS 喷火龙 Charizard` + `🎙️语音喊招`)** | 从固定顶部 `▼` 小三角点开 **`[⚔️ 宝可梦对战]`**，全自动绑骨的 37 骨骼巨型 **喷火龙 (`Charizard.fbx` 含实时尾尖火焰与 4 行眼神图集；击败后可挑战 ✨闪光黑喷火龙)** 振翅咆哮降临！支持**裸手手指直戳 / 射线捏合点击 3D 技能卡**（`⚡十万伏特`、`💨电光一闪`、`🗡️铁尾`、`🌐电球`），进入对战自动开启持续语音监听——喊出 **「皮卡丘，使用十万伏特 / 电光一闪 / 铁尾 / 电球 / 伏特攻击！」** 即可立即施放或**预约锁定下一回合自动出招**！喷火龙亦配齐 **`🔥喷射火焰`、`🔥大字爆炎（立体3D大字烈焰）`、`🐉龙之爪`、`🌪️空气斩`** 全套骨骼动作与特效！ |
-| **▼ 固定顶部小三角形展开菜单 (`[🍓喂食物]` · `[⚔️宝可梦对战]` · `[🎾丢球捡回]`)** | 取消裸手误触发的捏食物/抓球手势，在 XREAL 眼镜视野顶部中央设有**固定小水晶三角形展开按钮 (`▼` / `▲`)**（手机面板同步配备 `▼ 互动玩法` 小三角抽屉），点开后清爽呈现喂食、宝可梦对战与丢球捡回，点击任一玩法自动收起菜单！ |
-| **🥰 双手托举贴手心撒娇 (`Side-Palm Cuddle`)** | 当你**一只手托举着皮卡丘**，将**另一只手靠近且手心正面向上稳稳停在皮卡丘旁边 (`~0.52s`)** 时，单次概率判定（**约 58% 概率**）皮卡丘会挪到掌边、四肢微伏把软糯脸颊贴近你第二只手的手心蹭蹭撒娇！**一旦手晃动不稳或拿开立即中止缩回**，并进入 **`13~21s` 防重复冷却**，绝不在短时间内反复判断或抽搐触发 |
-| **⚡ 俯身动作尾巴 0% 穿模物理守护 (`Anti-Clipping Tail`)** | 针对 `16 四足小跑`、`10 伏特冲锋`、`09 电光一闪`、`12 瞌睡蜷眠` 及松鼠四足趴姿修正尾骨后扬旋转符号，并在骨骼解算层加入基于躯干前倾角的**物理防穿模尾骨反向限位保护**，彻底杜绝俯身时闪电尾穿入背部或后脑勺 |
-| **🐿️ 松鼠式四足趴伏与爬行 (`Squirrel Quadruped`)** | 日常在手掌心与桌/地面上，皮卡丘高频展现**松鼠式四肢着地乖巧趴伏翘尾、警觉半立双爪抱胸嗅探、以及走走停停的四足小碎步爬行探索** |
-| **🤲 双手不乱跳独占锁定 (`Single-Perch Lock`)** | 3D 空间连续性左右手槽位锁定：一只手托起皮卡丘后，伸出第二只手**绝不会在两手之间来回乱跳**；只有把托举手彻底翻转朝下才会跳回地面 |
-| **摸头顶 (`HeadCrown`)** | **3 种随机撒娇姿态自动轮换**（①主动向上顶蹭你手心摇尾、②折起柔软“飞机耳”左右依偎、③开心小狗式后腿欢快蹬地）+ 抬手离开后 `0.85s` 抖耳揉脸余韵；高频播放 `16 四足小跑` 同款经典 **「Pika-Pika!」** |
-| **手指挑逗互动 (`Fingertip Tease`)** | 在皮卡丘面前伸出手指轻晃挑逗，皮卡丘会**优先伸出小猫爪肉垫随你手指上下左右追逐轻拍 (52%)**、凑近嗅闻并用小鼻尖轻碰指尖 (26%)、或双爪合拢抱住你的手指 (22%)，跨姿态切换全程 $C^1$ 平滑过渡 |
-| **小脸贴在手心里 (`Cheek-in-Palm`)** | 将张开或微拢的手掌停在皮卡丘脸旁，皮卡丘会主动歪身把软糯脸颊贴进你的掌心（**自动收起贴掌侧长耳防穿模，且不会误触电击**），随机切换 3 种依偎姿态 |
-| **单指抵胸比力气 (`Finger Sumo`)** | 用单根食指明确抵住皮卡丘前胸持续 `0.38s` 以上触发角力！皮卡丘扎稳马步双爪用力顶推你的指尖并柔顺发力摇摆，大喊 **「Piii-ka!!」**；当你顺势缩指让它赢时，它会得意挺胸欢呼跳跃！ |
-| **托下巴挠痒痒 (`Chin Scratch`)** | 掌心朝上用手指轻挠皮卡丘下巴，皮卡丘舒服得高高仰起小脑袋眯眼蹬腿享受 |
-| **立掌开心击掌 (`High-Five`)** | 张开手掌竖直朝向皮卡丘悬停，皮卡丘会踮起脚尖随机伸出单爪或双爪拍向你的掌心击掌 |
-| **戳左/右红脸颊 (`Finger Poke`)** | 用单根食指轻快戳红脸颊电气囊，指尖与脸颊之间迸发 3D 金色电弧火花 + 激灵惊呼 **「Pika?! Pika!」** |
-| **拨弄长耳朵 / 摸闪电尾巴** | 基于平滑速度阻尼向 3 节耳骨或闪电尾注入柔顺物理冲量，自然弯曲Q弹回弹 |
-| **挠软萌小肚皮 (`Belly`)** | 手指轻挠低位小肚皮，平滑过渡至仰身张嘴哈哈大笑 (`:DDD`) 拍肚皮 |
-| **掌心朝上悬停 (`Palm Up`)** | 远离皮卡丘摊平掌心朝上 0.4 秒召唤皮卡丘跳入掌心，随手 6DoF 移动兜风 |
-| **掌心朝下贴物 (`Palm Down`)** | 0.5 秒识别并锁定真实桌面、椅面或床铺，皮卡丘自动跳上来巡游 |
-
----
-
-## 四、24 项可逐一测试的全身骨骼 + 表情 + 特效动作清单
-
-1. **01 待机呼吸** ｜ 2. **02 挥手招呼** ｜ 3. **03 欢呼连跳** ｜ 4. **04 摸头撒娇**
-5. **05 戳肚大笑** ｜ 6. **06 十万伏特** ｜ 7. **07 铁尾劈击** ｜ 8. **08 高压电球**
-9. **09 电光一闪** ｜ 10. **10 伏特冲锋** ｜ 11. **11 捧吃树果** ｜ 12. **12 瞌睡蜷眠**
-13. **13 惊醒抖毛** ｜ 14. **14 歪头好奇** ｜ 15. **15 卖萌比耶** ｜ 16. **16 四足小跑**
-17. **17 双足散步** ｜ 18. **18 开心热舞** ｜ 19. **19 后空翻秀** ｜ 20. **20 生气跺脚**
-21. **21 委屈垂耳** ｜ 22. **22 晕眩转星** ｜ 23. **23 摇尾讨好** ｜ 24. **24 精灵球秀**
-
----
-
-## 五、19 组大谷育江原版皮卡丘多情绪真实语音库（`< 5ms` 零延迟 `SoundPool`）
-
-所有语音均经过高通滤波、首尾静音精准裁切与响度均衡母带处理，以无损 `24kHz 16-bit WAV` 打包在 `android/app/src/main/assets/voices/` 中（若后续为自定义角色替换配音，直接替换同名 `.wav` 运行 `rebuild-apk.bat` 即可）：
-
-| 语音文件 | 原版台词与情绪语气 | 绑定的交互与动作 |
+| Host Device / 您的主机设备 | Required APK(s) / 需安装的 APK | Experience & Setup / 体验与启动方式 |
 | :--- | :--- | :--- |
-| `v00_pikapika_bright.wav` | 欢快元气 **「Pika-Pika!」** | 01 待机呼吸 / 16 四足小跑 |
-| `v01_pikachu_hello.wav` | 热情上扬招呼 **「Pi-ka-chu~!」** | 02 挥手招呼 / 隔空挥手回应 / 精灵球落地登场 |
-| `v02_pika_jump.wav` | 清脆活力起跳 **「Pika!」** | 03 欢呼连跳 / 19 后空翻 / 跨桌椅床跳跃 |
-| `v03_pikapi_sweet.wav` | 温柔撒娇 **「Pika-pi~💕」** | 04 摸头享受撒娇 / 跳上掌心落稳 / 甜萌默认表情 |
-| `v04_pikachu_affection.wav` | 软糯依恋长音 **「Pika-chuuu~💕」** | 23 摇尾讨好求摸 / 真手抚摸头顶交替音 |
-| `v05_belly_laugh.wav` | 咯咯痒痒大笑 **「Pika-hehe-hahaha!😆」** | 05 戳肚大笑 / 真手挠肚皮 / 弯眼大笑表情 |
-| `v06_thunder_roar.wav` | 高亢蓄力咆哮 **「Piii-kaaa!!⚡」** | 06 十万伏特 / 10 伏特冲锋（叠加 3D 雷电轰鸣） |
-| `v07_fierce_mad.wav` | 奶凶发力怒喝 **「Piii-ka!!😠」** | 07 铁尾劈击 / 08 高压电球 / 20 生气跺脚 / 挑眉放电表情 |
-| `v08_quick_dash.wav` | 敏捷短促冲刺 **「Pi-ka!」** | 09 电光一闪高速冲刺 |
-| `v09_happy_sing.wav` | 旋律欢唱 **「Pika-pika~ Pikachu~!🎵」** | 11 捧吃树果 / 18 开心热舞 / 弹指喂果 |
-| `v10_sleepy_nap.wav` | 困倦轻柔呢喃 **「Pika... Pika...💤」** | 12 打瞌睡点头蜷眠 |
-| `v11_startled_zap.wav` | 激灵惊呼 **「Pika?! Pika!😲」** | 13 惊醒抖毛 / 戳左右红脸颊触电 |
-| `v12_curious_tilt.wav` | 歪头疑惑 **「Pi... ka?❓」** | 14 歪头好奇嗅探（变体 1） |
-| `v13_curious_ask.wav` | 上扬追问 **「Pi-ka-chu?❓」** | 14 歪头好奇（变体 2） / 手拍桌面识别出新家具台面 |
-| `v14_cute_vpose.wav` | 得意甜萌亮相 **「Piii-ka-chu~!✌️」** | 15 卖萌比耶 / 24 精灵球秀 / V 字剪刀手 |
-| `v15_sad_whimper.wav` | 委屈低头抽泣 **「Pika... Pikachu...🥺」** | 21 委屈垂耳低头 / 八字委屈表情 |
-| `v16_dizzy_spin.wav` | 晕眩转圈 **「Piii-ka-piii-kaaa~!😵」** | 22 受击晕眩转星 / 紧闭晕眩表情 |
-| `v17_ear_soft.wav` | 软萌轻呼 **「Pika~」** | 拨弄左/右长耳朵弹簧回弹 |
-| `v18_tail_cheer.wav` | 元气应答 **「Pika-pi! Pika~!」** | 17 双足散步 / 摸背后闪电尾 / 召唤跳上掌心 |
+| **🚀 Genuine XREAL Beam Pro**<br>正牌 Beam Pro (`X4000` / NebulaOS 2.0) | **Install ONLY 1 APK / 仅装 1 个**：<br>`XREAL-PikachuPartner-XR.apk` | **No base app needed! / 无需安装底座！** Uses native `Presentation` on physical glasses display (avoids `Sys2038` occlusion & keeps NebulaOS 6DoF + Bare-Hand IPC alive). Plug & play! |
+| **📱 Regular Android Flagship Phones (No Root)**<br>普通安卓手机（骁龙 8 Gen 2 / 3 / Elite：一加、三星、小米、OPPO、vivo 等）+ **Air 2 Ultra / Air Series** | **Install BOTH APKs / 安装 2 个**：<br>① `XREAL-Spacedesk-6DoF-Base-with-Log.apk`<br>② `XREAL-PikachuPartner-XR.apk` | 1. Open **① SpaceDesk 6DoF Base** first & grant **Camera + USB permissions**.<br>2. Launch **② Pikachu XR** (from SpaceDesk AR menu or phone home screen) — the base automatically hands over exclusive **200Hz 6DoF + Bare-Hand Tracking** to the game! |
+| **🕶️ Any DP Phone or Beam Pro**<br>+ **XREAL One / One Pro / XREAL 1S (Built-in X1 Chip)** | **Install ONLY 1 APK / 仅装 1 个**：<br>`XREAL-PikachuPartner-XR.apk` | Auto-detects built-in **X1 spatial chip** (prevents legacy MCU menu lockup), runs natively at **60Hz / 90Hz / 120Hz**, with 1-tap switcher for **3840×1080 Full 3D / 1920×1080 Half 3D / 1920×1080 2D**! |
+| **🪞 Mirror-Only DP Phones (e.g., Galaxy Z Flip6)**<br>or **Phone-Only 3D Preview** | **Install ONLY 1 APK / 仅装 1 个**：<br>`XREAL-PikachuPartner-XR.apk` | Automatically enables **Pure-Black Mirror AR Mode** when no secondary Display ID exists; unplugged mode runs interactive touch 3D studio on phone screen. |
 
 ---
 
-## 六、一键编译与安装命令
+## 👓 Full XREAL Hardware Compatibility · 全系 XREAL 眼镜与外设兼容
 
-- **仅重新打包签名 APK**：双击 `rebuild-apk.bat`（或运行 `powershell -ExecutionPolicy Bypass -File .\build_apk.ps1`）
-- **编译并通过 ADB 一键安装到手机（自动授予相机权限）**：双击 `install-apk-to-phone.bat`
+- **XREAL Air 2 Ultra**: Full stereo **6DoF Floor-Anchored SLAM + 26-Joint Bare-Hand 3D Gesture Tracking + Real Furniture Surface Detection**.  
+  *(完整支持双目 6DoF 地面定位 + 26 关节裸手 3D 触摸/训犬手势 + 真实桌椅平面扫描)*
+- **XREAL One / XREAL One Pro / XREAL 1S (X1 Spatial Chip)**: Native X1 hardware stabilization, safe `60 / 90 / 120Hz` DP handshake (never forces unsupported 72Hz), persistent 3-mode 3D/2D switcher.  
+  *(原生支持内置 X1 空间芯片，自适应 60/90/120Hz 防黑屏握手，支持三档 3D/2D 模式记忆切换)*
+- **XREAL Air / XREAL Air 2 / XREAL Air 2 Pro / Nreal Light**: Full 3D SBS optical see-through, 3DoF/6DoF tracking (with Beam Pro or Base), companion multi-touch trackpad & Bluetooth/USB Gamepad support.  
+  *(完整支持纯黑光学透视 3D SBS、Beam Pro/底座空间追踪、手机盲操触控台与蓝牙/有线手柄视角解耦操控)*
+- **☀️ Scoped Clear-Lens Option (`仅本作禁电致变色`)**: Optional 1-tap toggle keeps XREAL electrochromic lenses crystal-clear **only while inside this app** so Pikachu blends naturally into your bright room, and **automatically restores your default dimming level upon exit**.
+
+---
+
+## 🌟 Core Spatial MR Features · 四大核心混合现实玩法
+
+### 1. 🏠 Real-Floor `1.22m` 6DoF Spatial Pet, Furniture Hopping & Palm Perch · 真实地面伙伴与掌心托举
+- **3D Poké Ball Parabolic Summon (开场精灵球落地召唤)**: Once 6DoF locks on, a 3D Poké Ball arcs down to your real floor (`~1.22m` below eye level), bounces twice, and materializes life-size Pikachu directly on your floor with zero artificial base rings.
+- **Real Desk/Chair Hopping (跨桌椅抛物线跳跃)**: Combines SLAM horizontal plane detection with a **0.5s Palm-Down Tap (`掌心朝下贴桌面 0.5 秒`)** to register real desks, chairs, or beds so Pikachu hops across your room furniture.
+- **🤲 Summon to Your Palm (`唤上掌心` + 10 Autonomous Micro-Behaviors)**: Hold an open palm **face-up for `0.4s`** (or tap `[🤲 To Palm / 唤上掌心]`), and Pikachu leaps onto your hand as a `12cm` palm-sized companion — making 6DoF eye contact, peeking over your fingers, yawning & napping with `Zzz` bubbles, grooming its long ears with 3D spring physics, and swinging its short legs! Flip your palm face-down to let Pikachu hop back to the floor.
+- **4 Switchable Character Forms (4 种形态)**: `⚡ Male Pikachu` · `💛 Female Heart-Tail` · `✨ Shiny Pikachu` · `🐉 Auto-Rigged Spirit Beast`.
+
+### 2. 🖐 High-Sensitivity Bare-Hand Petting & 🐶 Obedience Gesture Tricks · 裸手互动与训犬手势
+Tap **`✋ Hand:OFF (Tap) / 手势:休眠(点开)`** on the top bar to wake stereo bare-hand tracking (with anti-jitter session locking & anti-clipping tail physics):
+
+| Bare-Hand Gesture / 裸手动作 | How to Trigger / 触发方式 | Live 3D Reaction / 皮卡丘实时反应 |
+| :--- | :--- | :--- |
+| **☝️ Backflip Command (`指挥后空翻`)** | Hold index finger steady `2.0s` → **draw a circle** | Locks gaze onto your fingertip stardust → performs a **360° Backflip**! |
+| **🤲 Shake Paw (`握手 / 换手`)** | Hold open palm face-up near chest height | Sits politely and places left or right paw into your palm! |
+| **✊ Sit (`坐下`)** | Hold a closed fist for `0.6s` | Tucks legs and sits attentively looking up at you |
+| **🖐⬇️ Lie Down / Roll Over (`趴下 / 打滚`)** | Press flat palm downward (repeat to roll!) | Lies flat on belly; press again to **roll over 360°**! |
+| **👋⬅️ Come Here (`招手唤回`)** | Wave hand inward from afar | Sprints on all fours right up to your feet and sits |
+| **Head Pet / Chin Scratch / Cheek Cuddle** | Stroke crown, scratch chin, or hold palm by cheek | Folds airplane ears happily, tilts chin up, or nuzzles cheek into your palm |
+| **Poke Red Cheeks / Brush Ears / Tickle Belly** | Poke electric pouches, brush ears, or tickle belly | Sparks 3D golden lightning arcs, Q-bounces 3-bone ears, or laughs on back! |
+
+### 3. ⚔️ 5-Pokémon 3D Turn-Based AR Battle + 🎙️ 6-Language Voice Commands · 宝可梦空间对战与语音喊招
+Tap **`[⚔️ Pokémon Battle / 宝可梦对战]`** on the phone home bar or the top `▼` crystal menu in glasses:
+- **5 Playable & Opponent Pokémon (with Unlockable Shiny Forms / 5 大可轮换参战宝可梦)**:  
+  `⚡ Pikachu (皮卡丘)` · `🔥 Charizard (喷火龙)` · `🌊 Blastoise (水箭龟)` · `🍃 Venusaur (妙蛙花)` · `🔮 Mewtwo (超梦)`
+- **13 3D Moves & 6 Signature Ultimates (13 招立体特效与 6 大终极奥义)**:  
+  `⚡ Thunderbolt / 十万伏特`, `🔥 Fire Blast / 大字爆炎` (3D Kanji Fire Wall), `🌊 Hydro Pump / 高压水炮`, `🍃 Leaf Storm / 飞叶风暴`, `☄️ Draco Meteor / 流星群`, `🔮 Psychic / 精神强念`, `💨 Quick Attack / 电光一闪`, `🗡️ Iron Tail / 铁尾`, `💥 Volt Tackle / 伏特攻击`, `❄️ Ice Beam / 冰冻光束`, `🧪 Sludge Bomb / 污泥炸弹`, etc.
+- **Bare-Hand 3D Card Tap + 🎙️ Live Voice Command Casting**: Speak move or Pokémon names in **any of the 6 supported languages** (e.g., *"Thunderbolt!"*, *「十万伏特！」*, *「10まんボルト！」*, *"Tonnerre !"*, *「10만볼트!」*) to cast immediately or lock in your next turn's move!
+
+---
+
+## 🌍 Multi-Language, Screenshot & Bug Report Contact · 6 国语言、截图日志与问题反馈邮箱
+
+- **🌐 6 Built-in Languages with Zero-Glitch 3D Hot-Reload（内置 6 国语言实时热切换）**:
+  - **简体中文 · 繁體中文 · English · 日本語 · Français · 한국어**
+  - Auto-detects system language on first launch; tap **`🌐`** at the top-right to hot-swap phone UI, all 3D spatial cards/nameplates inside XREAL glasses, and voice recognition language instantly without restarting 6DoF!
+- **📸 1-Tap Auto-Save Screenshot to Gallery（`📸 截图存相册`）**:
+  - Captures the live 3D OpenGL glasses view + phone controller side-by-side and saves automatically to `Pictures/PikachuXR` in your system Gallery — super convenient for sharing visual feedback or UI suggestions!
+- **📋 1-Tap Copy Error & Diagnostic Log（`📋 复制日志` — Built into BOTH Game & SpaceDesk Base）**:
+  - One tap copies top-pinned crash/error highlights, device SoC, DisplayManager routing, USB VID/PID permissions, Hexagon DSP paths, and native 6DoF status straight to clipboard (zero ADB needed).
+
+### 📧 Contact & Bug Reports · 报错反馈与修改建议联系方式
+If you encounter any compatibility issue, crash, black screen, or have feature/gameplay suggestions on your XREAL glasses or phone, please tap **`📋 Copy Log / 复制日志`** (and optionally attach a **`📸 Save Shot / 截图存相册`** image) and send it to:  
+如果您在任何手机或 XREAL 眼镜上遇到报错、黑屏、手势/6DoF 兼容问题，或有任何玩法修改建议，欢迎点击游戏或底座右上角的 **`📋 复制日志`**（可附上 **`📸 截图存相册`** 图片）直接发送邮件联系作者，或提交 GitHub Issue：
+
+- ✉️ **Author Email / 作者联系邮箱**：**[weiwenlin91@gmail.com](mailto:weiwenlin91@gmail.com)**
+- 🐛 **GitHub Issues**：**[Submit an Issue Here](https://github.com/Kingin789/XREAL-BeamPro-Pikachu-XR/issues)**
+
+---
+
+## 🛠️ Build from Source · 源码一键编译说明
+
+Requirements: Windows 10/11 PowerShell, Android SDK (`platforms/android-36`, `build-tools/36.0.0`, `ndk/28.2.13676358`), JDK 17, Python 3.
+
+```powershell
+# Build 16KB-aligned v1+v2+v3 signed APK (auto-verifies all 51 JNI symbols)
+powershell -ExecutionPolicy Bypass -File .\build_apk.ps1
+
+# Build & install directly to connected Beam Pro / Android phone via ADB
+powershell -ExecutionPolicy Bypass -File .\build_apk.ps1 -Install
+```
+
+---
+
+## ⚠️ Disclaimer · 非商业声明
+
+Non-commercial fan-made spatial computing, 6DoF SLAM & bare-hand tracking technical showcase for **XREAL Beam Pro** and **XREAL AR Glasses**. Pokémon, Pikachu, Charizard, Blastoise, Venusaur, Mewtwo and related character names are trademarks of Nintendo / Creatures Inc. / GAME FREAK inc.  
+本项目为面向 XREAL Beam Pro 与 XREAL AR 眼镜生态的非商业空间计算与裸手交互技术演示，宝可梦相关角色版权归 Nintendo / Creatures Inc. / GAME FREAK inc. 所有。
+
+---
+
+## 🔑 Keywords / Search Tags
+
+`XREAL` · `XREAL Beam Pro` · `Beam Pro` · `X4000` · `XREAL Air` · `XREAL Air 2` · `XREAL Air 2 Pro` · `XREAL Air 2 Ultra` · `XREAL One` · `XREAL One Pro` · `XREAL 1S` · `X1 Chip` · `Nreal` · `Nreal Air` · `Nreal Light` · `NebulaOS` · `NRSDK` · `SpaceDesk` · `我的眼镜` · `AR Glasses` · `6DoF` · `Hand Tracking` · `Bare-Hand Gesture` · `Mixed Reality` · `Spatial Computing` · `Spatial Pet` · `Virtual Pet` · `Pikachu AR` · `Pokemon AR` · `皮卡丘 AR` · `ピカチュウ AR` · `피카츄 AR` · `OpenGL ES 3.0` · `Android XR`

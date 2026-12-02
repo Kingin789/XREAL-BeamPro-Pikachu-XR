@@ -32,6 +32,12 @@ if (Test-Path -LiteralPath $voiceScript) {
     & python $voiceScript
     if ($LASTEXITCODE -ne 0) { throw "master_pikachu_voices.py failed!" }
 }
+$btlScript = Join-Path $projRoot 'tools\export_3ds_battle_pkmr.py'
+$btlCheck  = Join-Path $mainDir 'assets\models\btl_mewtwo.pkmr'
+if ((Test-Path -LiteralPath $btlScript) -and -not (Test-Path -LiteralPath $btlCheck)) {
+    & python $btlScript
+    if ($LASTEXITCODE -ne 0) { throw "export_3ds_battle_pkmr.py failed!" }
+}
 
 if (Test-Path -LiteralPath $stageDir) {
     Remove-Item -LiteralPath $stageDir -Recurse -Force
@@ -48,11 +54,58 @@ if (Test-Path -LiteralPath $feelCfg) {
 }
 Copy-Item -LiteralPath (Join-Path $projRoot 'android\app\nrsdk_runtime.dex') -Destination (Join-Path $stageDir 'nrsdk_runtime.dex') -Force
 
-Write-Host "=== [1/6] Compiling Native C++17 48-Bone Skinned Pikachu + NRSDK Bare-Hand Engine (libpikachu_mr.so) ===" -ForegroundColor Cyan
+Write-Host "=== [1/6] Compiling Native C++17 48-Bone Skinned Pikachu + NRSDK Bare-Hand Engine (libpikachu_mr.so, 16KB Page Aligned) ===" -ForegroundColor Cyan
 $cppSrc = "$stageMain\cpp\pikachu_mr.cpp"
 $outSo  = "$stageMain\jniLibs\arm64-v8a\libpikachu_mr.so"
-& $ndkClang -std=c++17 -O3 -fPIC -shared -Wall -Wextra -Wno-unused-parameter $cppSrc -o $outSo -lGLESv3 -ljnigraphics -landroid -llog -ldl -lm
+$llvmNm = "$sdkRoot\ndk\28.2.13676358\toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-nm.exe"
+& $ndkClang -std=c++17 -O3 -fPIC -shared "-Wl,-z,max-page-size=16384" -Wall -Wextra -Wno-unused-parameter $cppSrc -o $outSo -lGLESv3 -ljnigraphics -landroid -llog -ldl -lm
 if ($LASTEXITCODE -ne 0) { throw "Native C++ compilation failed!" }
+
+$pyJniCheck = "$buildDir\verify_jni_symbols.py"
+$pyJniCode = @'
+import re, struct, subprocess, sys
+
+java_file, so_file, nm_bin = sys.argv[1], sys.argv[2], sys.argv[3]
+src = open(java_file, 'r', encoding='utf-8').read()
+decl = re.findall(r'public\s+static\s+native\s+\S+\s+(\w+)\s*\(', src)
+nm_out = subprocess.check_output([nm_bin, '-D', '--defined-only', so_file], text=True)
+exported = set()
+for line in nm_out.splitlines():
+    parts = line.strip().split()
+    if parts:
+        exported.add(parts[-1])
+
+missing = []
+for m in decl:
+    sym = f'Java_com_xreal_pikachuxr_PikaNative_{m}'
+    if sym not in exported:
+        missing.append(sym)
+
+if missing:
+    print(f'[FATAL] Missing {len(missing)} JNI symbols in libpikachu_mr.so:', missing)
+    sys.exit(1)
+
+with open(so_file, 'rb') as f:
+    ehdr = f.read(64)
+    e_phoff = struct.unpack_from('<Q', ehdr, 32)[0]
+    e_phentsize, e_phnum = struct.unpack_from('<HH', ehdr, 54)
+    f.seek(e_phoff)
+    min_align = None
+    for _ in range(e_phnum):
+        ph = f.read(e_phentsize)
+        p_type = struct.unpack_from('<I', ph, 0)[0]
+        p_align = struct.unpack_from('<Q', ph, 48)[0]
+        if p_type == 1:
+            min_align = p_align if min_align is None else min(min_align, p_align)
+
+print(f'[JNI & 16KB OK] {len(decl)}/{len(decl)} PikaNative JNI symbols matched 1:1 | ELF PT_LOAD p_align=0x{min_align:x}')
+if min_align is not None and min_align < 16384:
+    print(f'[FATAL] libpikachu_mr.so PT_LOAD alignment {min_align} < 16384!')
+    sys.exit(1)
+'@
+[System.IO.File]::WriteAllText($pyJniCheck, $pyJniCode, (New-Object System.Text.UTF8Encoding($false)))
+& python $pyJniCheck "$stageMain\java\com\xreal\pikachuxr\PikaNative.java" $outSo $llvmNm
+if ($LASTEXITCODE -ne 0) { throw "JNI symbol or 16KB ELF alignment check failed!" }
 
 Copy-Item -LiteralPath $outSo -Destination (Join-Path $mainDir 'jniLibs\arm64-v8a\libpikachu_mr.so') -Force
 
@@ -136,15 +189,28 @@ $signedStageApk = "$buildDir\XREAL-PikachuPartner-XR-v1.0.apk"
 & $apksigner sign --ks $keystore --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android --min-sdk-version 26 --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --out $signedStageApk $alignedApk
 if ($LASTEXITCODE -ne 0) { throw "apksigner failed!" }
 
-$distApk = Join-Path $distDir 'XREAL-PikachuPartner-XR-v1.0.apk'
-$cnName  = [regex]::Unescape('\u76ae\u5361\u4e18AR\u7a7a\u95f4\u4f19\u4f34XR-24\u52a8\u4f5c\u6d4b\u8bd5\u7248.apk')
-$rootApk = Join-Path $projRoot $cnName
+& $zipalign -c -P 16 4 $signedStageApk
+if ($LASTEXITCODE -ne 0) { throw "16KB zipalign verification failed on signed APK!" }
+& $apksigner verify --verbose $signedStageApk | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "apksigner verification failed!" }
+
+$distApk   = Join-Path $distDir 'XREAL-PikachuPartner-XR-v1.0.apk'
+$cnName    = [regex]::Unescape('\u76ae\u5361\u4e18AR\u7a7a\u95f4\u4f19\u4f34XR-24\u52a8\u4f5c\u6d4b\u8bd5\u7248.apk')
+$compatName= [regex]::Unescape('\u76ae\u5361\u4e18AR\u7a7a\u95f4\u4f19\u4f34XR-\u5168\u8bbe\u5907\u5168\u773c\u955c\u517c\u5bb9\u7248.apk')
+$rootApk   = Join-Path $projRoot $cnName
+$compatApk = Join-Path $projRoot $compatName
 
 Copy-Item -LiteralPath $signedStageApk -Destination $distApk -Force
 Copy-Item -LiteralPath $signedStageApk -Destination $rootApk -Force
+Copy-Item -LiteralPath $signedStageApk -Destination $compatApk -Force
+$ghDir = Join-Path $projRoot ([regex]::Unescape('GitHub\u53d1\u5e03\u5305'))
+if (Test-Path -LiteralPath $ghDir) {
+    Copy-Item -LiteralPath $signedStageApk -Destination (Join-Path $ghDir 'XREAL-PikachuPartner-XR.apk') -Force
+}
 
 $sizeMB = [math]::Round((Get-Item -LiteralPath $distApk).Length / 1MB, 2)
-Write-Host "[SUCCESS] Built Signed APK ($sizeMB MB):" -ForegroundColor Green
+Write-Host "[SUCCESS] Built & Verified 16KB-Aligned Signed APK ($sizeMB MB):" -ForegroundColor Green
+Write-Host "  -> $compatApk" -ForegroundColor Green
 Write-Host "  -> $rootApk" -ForegroundColor Green
 Write-Host "  -> $distApk" -ForegroundColor Green
 

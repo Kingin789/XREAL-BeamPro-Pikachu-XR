@@ -17,16 +17,11 @@ import android.util.Log;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
- * Continuous Pokémon Battle Voice Command Engine.
+ * Continuous 6-Language Pokémon Battle Voice Command Engine (zh-CN / zh-TW / en / ja / fr / ko).
  * Automatically activates when entering Battle Mode and shuts down cleanly when Battle Mode ends.
- * Recognizes Chinese & homophone battle commands such as:
- *   - "皮卡丘，使用十万伏特！" -> BMOVE_THUNDERBOLT (0)
- *   - "皮卡丘，使用电光一闪！" -> BMOVE_QUICK_ATTACK (1)
- *   - "皮卡丘，使用铁尾！"     -> BMOVE_IRON_TAIL (2)
- *   - "皮卡丘，使用电球！"     -> BMOVE_ELECTRO_BALL (3)
- *   - "皮卡丘，使用伏特攻击！" -> BMOVE_VOLT_TACKLE (4)
  */
 public final class PikaVoiceCommander {
     private static final String TAG = "PikachuXR";
@@ -38,20 +33,30 @@ public final class PikaVoiceCommander {
     private static volatile boolean sIsListeningNow = false;
     private static volatile long sLastCommandTimeMs = 0L;
     private static volatile int sLastCommandMove = -1;
-    private static volatile String sStatusLine = "🎙️ 语音待机（进入对战自动开启语音识别）";
-
-    private static final String[] MOVE_NAMES = new String[]{
-            "⚡ 十万伏特",
-            "💨 电光一闪",
-            "🗡️ 铁尾",
-            "🌐 电球",
-            "💥 伏特攻击"
-    };
+    private static volatile String sStatusLine = "";
 
     private PikaVoiceCommander() {}
 
     public static String getVoiceStatusLine() {
+        if (sStatusLine == null || sStatusLine.isEmpty()) {
+            return PikaI18n.voiceStandby(PikaI18n.getLang(sAppCtx));
+        }
         return sStatusLine;
+    }
+
+    public static void onLanguageChanged(final Context ctx) {
+        if (ctx != null && sAppCtx == null) {
+            sAppCtx = ctx.getApplicationContext();
+        }
+        final int lang = PikaI18n.getLang(ctx != null ? ctx : sAppCtx);
+        sMainHandler.post(() -> {
+            if (sBattleListeningWanted) {
+                stopAndReleaseOnMain();
+                startListeningLoopOnMain();
+            } else {
+                sStatusLine = PikaI18n.voiceStandby(lang);
+            }
+        });
     }
 
     public static void syncWithBattleState(final Context ctx, final boolean battleActive) {
@@ -108,9 +113,10 @@ public final class PikaVoiceCommander {
     private static void startListeningLoopOnMain() {
         sMainHandler.removeCallbacks(sRestartRunnable);
         if (!sBattleListeningWanted || sAppCtx == null) return;
+        final int lang = PikaI18n.getLang(sAppCtx);
 
         if (!hasAudioPermission(sAppCtx)) {
-            sStatusLine = "🎙️ 请授予麦克风权限以启用语音喊招！（也可手势直戳技能）";
+            sStatusLine = PikaI18n.voiceNeedMicPerm(lang);
             sMainHandler.postDelayed(sRestartRunnable, 1500L);
             return;
         }
@@ -133,10 +139,11 @@ public final class PikaVoiceCommander {
 
             if (sIsListeningNow) return;
 
+            String localeTag = PikaI18n.getSpeechLocaleTag(sAppCtx);
             Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN");
-            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "zh-CN");
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag);
             intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
             intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5);
             intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, sAppCtx.getPackageName());
@@ -146,12 +153,12 @@ public final class PikaVoiceCommander {
             sIsListeningNow = true;
             sRecognizer.startListening(intent);
             long sinceCmd = System.currentTimeMillis() - sLastCommandTimeMs;
-            if (!sStatusLine.startsWith("🎙️ 已识别") || sinceCmd > 3600L) {
-                sStatusLine = "🎙️ 语音监听中：请喊「皮卡丘，使用十万伏特 / 铁尾 / 电光一闪 / 电球」";
+            if (sinceCmd > 3600L || sStatusLine == null || sStatusLine.isEmpty()) {
+                sStatusLine = PikaI18n.voiceListeningPrompt(lang);
             }
         } catch (Throwable t) {
             sIsListeningNow = false;
-            sStatusLine = "🎙️ 语音服务重连中（手势点击技能始终可用）";
+            sStatusLine = PikaI18n.voiceReconnecting(lang);
             Log.w(TAG, "SpeechRecognizer start notice: " + t.getMessage());
             sMainHandler.postDelayed(sRestartRunnable, 1200L);
         }
@@ -165,7 +172,7 @@ public final class PikaVoiceCommander {
             try { sRecognizer.destroy(); } catch (Throwable ignored) {}
             sRecognizer = null;
         }
-        sStatusLine = "🎙️ 语音已关闭（进入宝可梦对战时自动开启）";
+        sStatusLine = PikaI18n.voiceStandby(PikaI18n.getLang(sAppCtx));
     }
 
     private static final Runnable sRestartRunnable = () -> {
@@ -199,7 +206,6 @@ public final class PikaVoiceCommander {
                 }
                 sMainHandler.postDelayed(sRestartRunnable, 600L);
             } else {
-                // Normal silence/no-match timeout -> seamlessly continue listening throughout battle!
                 sMainHandler.postDelayed(sRestartRunnable, 220L);
             }
         }
@@ -229,23 +235,37 @@ public final class PikaVoiceCommander {
 
     private static void handleRecognizedHypotheses(List<String> list, boolean isFinal) {
         if (list == null || list.isEmpty() || !PikaNative.isLoaded() || !sBattleListeningWanted) return;
+        int lang = PikaI18n.getLang(sAppCtx);
+        String[] mvLabels = PikaI18n.getBattleMoveShortLabels(lang);
+        String[] spLabels = PikaI18n.getBattleSpeciesLabels(lang);
 
         for (String raw : list) {
             if (raw == null || raw.trim().isEmpty()) continue;
             int moveId = matchPokemonMoveKeyword(raw);
             if (moveId >= 0) {
                 long now = System.currentTimeMillis();
-                // Prevent partial + final results of the same spoken phrase from double-queuing!
                 if (moveId == sLastCommandMove && (now - sLastCommandTimeMs) < 1850L) {
                     return;
                 }
                 sLastCommandTimeMs = now;
                 sLastCommandMove = moveId;
                 PikaNative.nativeQueueVoiceBattleMove(moveId);
-                String mvLabel = (moveId < MOVE_NAMES.length) ? MOVE_NAMES[moveId]
-                        : (moveId == 98 ? "🏳️ 退出对战" : (moveId == 97 ? "💛 皮卡丘元气回应" : "🔄 再战一场"));
-                sStatusLine = "🎙️ 已识别「" + raw.trim() + "」→ " + mvLabel;
-                Log.i(TAG, "Voice Battle Command matched: \"" + raw + "\" -> moveId=" + moveId);
+                String mvLabel;
+                if (moveId >= 100 && moveId < 100 + mvLabels.length) {
+                    mvLabel = mvLabels[moveId - 100];
+                } else if (moveId >= 200 && moveId < 205) {
+                    mvLabel = PikaI18n.allyPrefix(lang) + spLabels[moveId - 200];
+                } else if (moveId >= 210 && moveId < 215) {
+                    mvLabel = PikaI18n.enemyPrefix(lang) + spLabels[moveId - 210];
+                } else if (moveId == 98) {
+                    mvLabel = PikaI18n.btnLeaveShort(lang);
+                } else if (moveId == 97) {
+                    mvLabel = "💛 Pika!";
+                } else {
+                    mvLabel = PikaI18n.btnRematchShort(lang);
+                }
+                sStatusLine = PikaI18n.voiceRecognized(lang, raw.trim(), mvLabel);
+                Log.i(TAG, "Voice Battle Command matched: \"" + raw + "\" -> cmdId=" + moveId);
                 return;
             }
         }
@@ -256,57 +276,131 @@ public final class PikaVoiceCommander {
     }
 
     /**
-     * Matches spoken Mandarin / English move keywords + common ASR homophones:
-     *   0 = 十万伏特, 1 = 电光一闪, 2 = 铁尾, 3 = 电球, 4 = 伏特攻击, 99 = 再来一局
+     * Matches spoken move & roster keywords across all 6 languages
+     * (Simplified Chinese, Traditional Chinese, English, Japanese, French, Korean).
      */
     public static int matchPokemonMoveKeyword(String raw) {
-        String s = raw.toLowerCase()
+        String s = raw.toLowerCase(Locale.ROOT)
                 .replace(" ", "")
+                .replace("-", "")
+                .replace("'", "")
+                .replace("’", "")
                 .replace("，", "")
                 .replace("。", "")
                 .replace("！", "")
                 .replace("!", "")
                 .replace(",", "");
 
-        // 0: ⚡ 十万伏特 (Check BEFORE 伏特攻击 so "十万伏特" never collides with "伏特"!)
-        if (s.contains("十万伏特") || s.contains("10万伏特") || s.contains("十万福特") || s.contains("10万福特")
-                || s.contains("十万伏") || s.contains("10万伏") || s.contains("十万福") || s.contains("十万富特")
-                || s.contains("十万博特") || s.contains("十万模特") || s.contains("打雷") || s.contains("放电")
-                || s.contains("thunderbolt")) {
-            return 0;
+        // 100: ⚡ Thunderbolt / 十万伏特 / 十萬伏特 / 10まんボルト / Tonnerre / 10만볼트
+        if (s.contains("十万伏特") || s.contains("十萬伏特") || s.contains("10万伏特") || s.contains("10萬伏特")
+                || s.contains("十万福特") || s.contains("十万伏") || s.contains("打雷") || s.contains("放电") || s.contains("放電")
+                || s.contains("thunderbolt") || s.contains("10まんボルト") || s.contains("10万ボルト") || s.contains("十万ボルト")
+                || s.contains("まんボルト") || s.contains("tonnerre") || s.contains("10만볼트") || s.contains("십만볼트")) {
+            return 100;
         }
-        // 4: 💥 伏特攻击 / 伏特冲锋
-        if (s.contains("伏特攻击") || s.contains("福特攻击") || s.contains("伏特冲锋") || s.contains("福特冲锋")
-                || s.contains("高压伏特") || s.contains("终极伏特") || s.contains("必杀技") || s.contains("volttackle")) {
-            return 4;
+        // 101: 🔥 Fire Blast / 大字爆炎 / だいもんじ / Déflagration / 불대문자
+        if (s.contains("大字爆炎") || s.contains("大字爆") || s.contains("大字火") || s.contains("大自爆炎")
+                || s.contains("大字暴炎") || s.contains("fireblast") || s.contains("だいもんじ") || s.contains("大文字")
+                || s.contains("déflagration") || s.contains("deflagration") || s.contains("불대문자") || s.contains("대문자")) {
+            return 101;
         }
-        // 1: 💨 电光一闪
-        if (s.contains("电光一闪") || s.contains("电光一山") || s.contains("电光衣衫") || s.contains("电光一扇")
-                || s.contains("电光石火") || s.contains("电光闪") || s.contains("电光一") || s.contains("quickattack")) {
-            return 1;
+        // 102: 🌊 Hydro Pump / 高压水炮 / 高壓水炮 / ハイドロポンプ / Hydrocanon / 하이드로펌프
+        if (s.contains("高压水炮") || s.contains("高壓水炮") || s.contains("水炮") || s.contains("超级水炮")
+                || s.contains("高压水泡") || s.contains("hydropump") || s.contains("ハイドロポンプ")
+                || s.contains("hydrocanon") || s.contains("하이드로펌프")) {
+            return 102;
         }
-        // 2: 🗡️ 铁尾
-        if (s.contains("铁尾") || s.contains("铁伟") || s.contains("铁卫") || s.contains("铁委")
-                || s.contains("铁味") || s.contains("贴尾") || s.contains("钢铁尾") || s.contains("铁尾巴")
-                || s.contains("甩尾") || s.contains("irontail")) {
-            return 2;
+        // 103: 🍃 Leaf Storm / 飞叶风暴 / 飛葉風暴 / リーフストーム / Tempête Verte / 리프스톰
+        if (s.contains("飞叶风暴") || s.contains("飛葉風暴") || s.contains("叶暴风") || s.contains("葉暴風")
+                || s.contains("飞叶快刀") || s.contains("leafstorm") || s.contains("リーフストーム")
+                || s.contains("tempêteverte") || s.contains("tempeteverte") || s.contains("리프스톰")) {
+            return 103;
         }
-        // 3: 🌐 电球 / 高压电球
-        if (s.contains("电球") || s.contains("点球") || s.contains("电求") || s.contains("电秋")
-                || s.contains("闪电球") || s.contains("高压电") || s.contains("electroball")) {
-            return 3;
+        // 104: ☄️ Draco Meteor / 流星群 / りゅうせいぐん / Draco-Météore / 용성군
+        if (s.contains("流星群") || s.contains("天龙流星") || s.contains("龙星群") || s.contains("陨石群") || s.contains("隕石群")
+                || s.contains("dracometeor") || s.contains("りゅうせいぐん") || s.contains("dracométéore")
+                || s.contains("dracometeore") || s.contains("용성군")) {
+            return 104;
         }
-        // 98: 🏳️ 退出对战 / 结束对战
-        if (s.contains("退出对战") || s.contains("结束对战") || s.contains("返回陪伴") || s.contains("不打了")) {
+        // 105: 🔮 Psychic / 精神强念 / 精神強念 / サイコキネシス / Psyko / 사이코키네시스
+        if (s.contains("精神强念") || s.contains("精神強念") || s.contains("精神念力") || s.contains("幻象术") || s.contains("幻象術")
+                || s.contains("念力") || s.contains("psychic") || s.contains("サイコキネシス")
+                || s.contains("psyko") || s.contains("사이코키네시스")) {
+            return 105;
+        }
+        // 112: 💥 Volt Tackle / 伏特攻击 / 伏特攻擊 / ボルテッカー / Électacle / 볼트태클
+        if (s.contains("伏特攻击") || s.contains("伏特攻擊") || s.contains("福特攻击") || s.contains("伏特冲锋") || s.contains("伏特衝鋒")
+                || s.contains("volttackle") || s.contains("ボルテッカー")
+                || s.contains("électacle") || s.contains("electacle") || s.contains("볼트태클")) {
+            return 112;
+        }
+        // 106: 💨 Quick Attack / 电光一闪 / 電光一閃 / でんこうせっか / Vive-Attaque / 전광석화
+        if (s.contains("电光一闪") || s.contains("電光一閃") || s.contains("电光石火") || s.contains("電光石火")
+                || s.contains("quickattack") || s.contains("でんこうせっか")
+                || s.contains("viveattaque") || s.contains("전광석화")) {
+            return 106;
+        }
+        // 107: 🗡️ Iron Tail / 铁尾 / 鐵尾 / アイアンテール / Queue de Fer / 아이언테일
+        if (s.contains("铁尾") || s.contains("鐵尾") || s.contains("钢铁尾") || s.contains("鋼鐵尾") || s.contains("甩尾")
+                || s.contains("irontail") || s.contains("アイアンテール")
+                || s.contains("queuedef") || s.contains("아이언테일")) {
+            return 107;
+        }
+        // 108: 🔥 Flamethrower / 喷射火焰 / 噴射火焰 / かえんほうしゃ / Lance-Flammes / 화염방사
+        if (s.contains("喷射火焰") || s.contains("噴射火焰") || s.contains("火焰放射") || s.contains("火炎放射")
+                || s.contains("flamethrower") || s.contains("かえんほうしゃ")
+                || s.contains("lanceflamme") || s.contains("화염방사")) {
+            return 108;
+        }
+        // 109: 🐉 Dragon Claw / 龙之爪 / 龍之爪 / ドラゴンクロー / Draco-Griffe / 드래곤클로
+        if (s.contains("龙之爪") || s.contains("龍之爪") || s.contains("龙爪") || s.contains("龍爪")
+                || s.contains("dragonclaw") || s.contains("ドラゴンクロー")
+                || s.contains("dracogriffe") || s.contains("드래곤클로")) {
+            return 109;
+        }
+        // 110: ❄️ Ice Beam / 冰冻光束 / 冰凍光束 / れいとうビーム / Laser Glace / 냉동빔
+        if (s.contains("冰冻光束") || s.contains("冰凍光束") || s.contains("急冻光线") || s.contains("急凍光線")
+                || s.contains("冷凍ビーム") || s.contains("icebeam") || s.contains("れいとうビーム")
+                || s.contains("laserglace") || s.contains("냉동빔")) {
+            return 110;
+        }
+        // 111: 🧪 Sludge Bomb / 污泥炸弹 / 污泥炸彈 / ヘドロばくだん / Bombe Beurk / 오물폭탄
+        if (s.contains("污泥炸弹") || s.contains("污泥炸彈") || s.contains("淤泥炸弹") || s.contains("毒炸弹")
+                || s.contains("sludgebomb") || s.contains("ヘドロばくだん") || s.contains("ヘドロ爆弾")
+                || s.contains("bombebeurk") || s.contains("오물폭탄")) {
+            return 111;
+        }
+
+        // Roster Switching (Player 200..204, Opponent 210..214)
+        boolean switchEnemy = s.contains("对手") || s.contains("對手") || s.contains("敌方") || s.contains("敵方")
+                || s.contains("opponent") || s.contains("enemy") || s.contains("相手") || s.contains("상대");
+        boolean switchTrigger = switchEnemy || s.contains("派出") || s.contains("换成") || s.contains("換成")
+                || s.contains("切换") || s.contains("切換") || s.contains("去吧") || s.contains("出来吧") || s.contains("出來吧")
+                || s.contains("choose") || s.contains("switch") || s.contains("go")
+                || s.contains("ゆけ") || s.contains("いけ") || s.contains("交代")
+                || s.contains("go") || s.contains("envoie") || s.contains("가랏") || s.contains("교체");
+        if (switchTrigger) {
+            int base = switchEnemy ? 210 : 200;
+            if (s.contains("超梦") || s.contains("超夢") || s.contains("mewtwo") || s.contains("ミュウツー") || s.contains("뮤츠")) return base + 4;
+            if (s.contains("妙蛙花") || s.contains("妙蛙") || s.contains("venusaur") || s.contains("フシギバナ") || s.contains("florizarre") || s.contains("이상해꽃")) return base + 3;
+            if (s.contains("水箭龟") || s.contains("水箭龜") || s.contains("blastoise") || s.contains("カメックス") || s.contains("tortank") || s.contains("거북왕")) return base + 2;
+            if (s.contains("喷火龙") || s.contains("噴火龍") || s.contains("charizard") || s.contains("リザードン") || s.contains("dracaufeu") || s.contains("리자몽")) return base + 1;
+            if (s.contains("皮卡丘") || s.contains("pikachu") || s.contains("ピカチュウ") || s.contains("피카츄")) return base;
+        }
+
+        // 98: Exit Battle
+        if (s.contains("退出对战") || s.contains("退出對戰") || s.contains("结束对战") || s.contains("結束對戰")
+                || s.contains("exitbattle") || s.contains("バトル終了") || s.contains("対戦終了")
+                || s.contains("quitterlecombat") || s.contains("배틀종료")) {
             return 98;
         }
-        // 97: 💛 皮卡丘加油 (Cute battle cheer acknowledgment without losing queued skill!)
-        if (s.contains("加油") || s.contains("上吧皮卡丘") || s.contains("皮卡丘上吧")) {
+        // 97: Cheer
+        if (s.contains("加油") || s.contains("がんばれ") || s.contains("화이팅") || s.contains("파이팅") || s.contains("allez")) {
             return 97;
         }
-        // 99: 🔄 再战一场 / 满血复活
-        if (s.contains("再来一局") || s.contains("再战一场") || s.contains("再来一次")
-                || s.contains("满血复活") || s.contains("站起来")) {
+        // 99: Rematch
+        if (s.contains("再来一局") || s.contains("再來一局") || s.contains("再战一场") || s.contains("再戰一場")
+                || s.contains("rematch") || s.contains("再戦") || s.contains("revanche") || s.contains("재대결")) {
             return 99;
         }
         return -1;

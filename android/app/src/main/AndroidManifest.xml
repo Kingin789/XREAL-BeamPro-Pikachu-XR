@@ -14,14 +14,25 @@
     <uses-permission android:name="android.permission.REORDER_TASKS" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
 
     <queries>
+        <package android:name="dev.spacedesk.next" />
+        <package android:name="com.universal.xrbase" />
         <package android:name="com.xreal.evapro.nebula" />
+        <package android:name="com.xreal.evapro.store" />
         <package android:name="ai.nreal.evapro.nebula" />
         <package android:name="ai.nreal.nebula.universal" />
+        <package android:name="ai.nreal.nebula.mainland" />
         <package android:name="com.xreal.companion" />
+        <package android:name="com.nreal.glasses" />
         <intent>
             <action android:name="ai.nreal.nrsdk.network.type.server" />
+        </intent>
+        <intent>
+            <action android:name="ai.nreal.nebula.display.IDisplayManager" />
         </intent>
         <intent>
             <action android:name="ai.nreal.sparrow.util.action.ServiceReceiver" />
@@ -41,11 +52,16 @@
     <uses-feature android:glEsVersion="0x00030000" android:required="false" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
 
     <application
         android:allowBackup="true"
+        android:allowAudioPlaybackCapture="true"
+        android:appCategory="productivity"
+        android:isGame="false"
         android:extractNativeLibs="true"
         android:hardwareAccelerated="true"
+        android:largeHeap="true"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
         android:label="@string/app_name"
@@ -63,7 +79,7 @@
             android:name="libnr_api.xreal.so"
             android:required="false" />
 
-        <!-- 100% Isolated Provider Authority: coexists cleanly with com.xreal.starhandxr & com.xreal.solarorb -->
+        <!-- 100% Isolated Provider Authority: coexists cleanly with com.xreal.starhandxr, com.xreal.tokyoskywar & com.xreal.solarorb -->
         <provider
             android:name="com.xreal.glassesdisplayplugevent.provider.GlassesInitProvider"
             android:authorities="com.xreal.pikachuxr.glassesdisplayplugevent.provider"
@@ -82,13 +98,13 @@
             android:enabled="true"
             android:exported="true" />
 
-        <!-- NRSDK Native AR Space MR App Metadata -->
+        <!-- NRSDK Native AR Space MR App Metadata (Air / Air 2 / Air 2 Pro / Air 2 Ultra / One / One Pro / 1S) -->
         <meta-data
             android:name="nreal_sdk"
             android:value="true" />
         <meta-data
             android:name="com.nreal.supportDevices"
-            android:value="1|NrealLight|2|NrealAir" />
+            android:value="1|NrealLight|2|NrealAir|3|XREALAir2|4|XREALAir2Pro|5|XREALAir2Ultra|6|XREALOne|7|XREALOnePro|9|XREALOneS" />
         <meta-data
             android:name="nr_features"
             android:value="multiResume" />
@@ -99,7 +115,7 @@
             android:name="android.max_aspect"
             android:value="4.0" />
 
-        <!-- Primary Launcher Activity (auto-routes to Dual-Display 6DoF Bare-Hand MR when XREAL glasses connected, or Native 3D Mono Test Studio on phone) -->
+        <!-- Primary Launcher Activity -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -110,7 +126,7 @@
             android:showWhenLocked="true"
             android:turnScreenOn="true"
             android:screenOrientation="portrait"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density|keyboard|keyboardHidden|navigation">
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density|keyboard|keyboardHidden|navigation|touchscreen|mcc|mnc|locale|layoutDirection|fontScale|colorMode|grammaticalGender|fontWeightAdjustment">
 
             <layout
                 android:defaultWidth="1280dp"
@@ -132,7 +148,7 @@
             android:launchMode="singleTask"
             android:taskAffinity="com.xreal.pikachuxr.entry"
             android:theme="@android:style/Theme.NoDisplay"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density|keyboard|keyboardHidden|navigation" />
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density|keyboard|keyboardHidden|navigation|touchscreen|mcc|mnc|locale|layoutDirection|fontScale|colorMode|grammaticalGender|fontWeightAdjustment" />
 
         <!-- Phone Companion 24-Action Director & Blind-Touch Controller (Display 0) -->
         <activity
@@ -144,9 +160,9 @@
             android:showWhenLocked="true"
             android:turnScreenOn="true"
             android:screenOrientation="portrait"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density|keyboard|keyboardHidden|navigation" />
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density|keyboard|keyboardHidden|navigation|touchscreen|mcc|mnc|locale|layoutDirection|fontScale|colorMode|grammaticalGender|fontWeightAdjustment" />
 
-        <!-- XREAL Full-FOV 3840x1080 @ 72Hz Stereo 3D OpenGL ES 3.0 Bare-Hand Interactive Character Activity -->
+        <!-- XREAL Full-FOV Stereo 3D OpenGL ES 3.0 Bare-Hand Interactive Character Activity -->
         <activity
             android:name=".PikaGlassActivity"
             android:exported="true"
@@ -157,7 +173,7 @@
             android:resizeableActivity="true"
             android:showWhenLocked="true"
             android:turnScreenOn="true"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density|keyboard|keyboardHidden|navigation" />
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density|keyboard|keyboardHidden|navigation|touchscreen|mcc|mnc|locale|layoutDirection|fontScale|colorMode|grammaticalGender|fontWeightAdjustment" />
 
     </application>
 </manifest>

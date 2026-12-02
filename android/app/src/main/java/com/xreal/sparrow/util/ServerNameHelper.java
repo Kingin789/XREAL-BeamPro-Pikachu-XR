@@ -80,10 +80,33 @@ public class ServerNameHelper {
         }
     }
 
+    private static boolean hasBundledNrApi(ApplicationInfo ai) {
+        if (ai == null) return false;
+        try {
+            if (ai.nativeLibraryDir != null && !ai.nativeLibraryDir.isEmpty()
+                    && new File(ai.nativeLibraryDir, "libnr_api.so").exists()) {
+                return true;
+            }
+            if (ai.sourceDir != null && !ai.sourceDir.isEmpty()) {
+                File parent = new File(ai.sourceDir).getParentFile();
+                if (parent != null && new File(parent, "lib/arm64/libnr_api.so").exists()) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
     public static String resolveInstalledNrServerPackage(Context ctx) {
         if (ctx == null) return "com.xreal.evapro.nebula";
         PackageManager pm = ctx.getPackageManager();
         if (pm != null) {
+            try {
+                ApplicationInfo sd = pm.getApplicationInfo("dev.spacedesk.next", 0);
+                if (hasBundledNrApi(sd)) return "dev.spacedesk.next";
+            } catch (Throwable ignored) {
+            }
             try {
                 Intent svcIntent = new Intent("ai.nreal.nrsdk.network.type.server");
                 List<ResolveInfo> list = pm.queryIntentServices(svcIntent, 0);
@@ -99,10 +122,13 @@ public class ServerNameHelper {
             }
 
             String[] candidates = new String[]{
+                    "com.universal.xrbase",
                     "com.xreal.evapro.nebula",
                     "ai.nreal.evapro.nebula",
                     "ai.nreal.nebula.universal",
-                    "com.xreal.companion"
+                    "ai.nreal.nebula.mainland",
+                    "com.xreal.companion",
+                    "com.nreal.glasses"
             };
             for (String pkg : candidates) {
                 try {
